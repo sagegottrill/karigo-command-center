@@ -74,9 +74,15 @@ export type RequestGroup = {
   key: string;
   targetType: string;
   truckReg: string;
+  /** "P068 (GGE90YK)" as the API stamped it; empty on older rows. */
+  truckLabel: string;
   description: string;
   requestedBy: string;
   reviewedBy: string;
+  /** When the request was raised — shown beside the name (owner word, 25 Nov 2026). */
+  requestedAt: string;
+  /** When the Head of Engineering approved or declined it. */
+  reviewedAt: string;
   date: string;
   lines: InventoryRequisition[];
   totalValue: number;
@@ -95,9 +101,12 @@ export function groupRequisitions(rows: InventoryRequisition[]): RequestGroup[] 
         key,
         targetType: r.targetType || "Truck Head",
         truckReg: r.truckReg,
+        truckLabel: r.truckLabel || "",
         description: r.description || r.reason,
         requestedBy: r.mechanic,
         reviewedBy: r.reviewedBy,
+        requestedAt: String(r.date || ""),
+        reviewedAt: r.reviewedAt ? String(r.reviewedAt) : "",
         date: r.date,
         lines: [],
         totalValue: 0,
@@ -106,7 +115,10 @@ export function groupRequisitions(rows: InventoryRequisition[]): RequestGroup[] 
     existing.lines.push(r);
     existing.totalValue += r.quantity * (Number(r.unitCost) || 0);
     if (r.date > existing.date) existing.date = r.date;
-    if (r.reviewedBy) existing.reviewedBy = r.reviewedBy;
+    if (r.reviewedBy) {
+      existing.reviewedBy = r.reviewedBy;
+      existing.reviewedAt = r.reviewedAt ? String(r.reviewedAt) : existing.reviewedAt;
+    }
     map.set(key, existing);
   }
   const groups = [...map.values()];
@@ -118,10 +130,18 @@ export function groupRequisitions(rows: InventoryRequisition[]): RequestGroup[] 
 }
 
 /** Lubricant badge in the same words. */
-export function fuelBadge(r: Pick<FuelRequest, "status">): { label: string; pill: string } {
+export function fuelBadge(
+  r: Pick<FuelRequest, "status"> & { raisedByPartner?: boolean; awaitingEngineering?: boolean },
+): { label: string; pill: string } {
   switch (r.status) {
     case "Requested":
-      return { label: "Awaiting HOE Review", pill: PILL["Awaiting HOE Review"] };
+      // ONLY THE STORE'S DRAW PASSES ENGINEERING (owner word, 24 Nov 2026).
+      // The API stamps `awaitingEngineering` on the row, so this word follows
+      // where the draw really is instead of guessing from `source` — which is
+      // 'Internal Use' for Operations' diesel and the store's alike.
+      return r.awaitingEngineering
+        ? { label: "Awaiting HOE Review", pill: PILL["Awaiting HOE Review"] }
+        : { label: "Awaiting Admin Approval", pill: PILL["Awaiting Admin Approval"] };
     case "HOE Approved":
       return { label: "Awaiting Admin Approval", pill: PILL["Awaiting Admin Approval"] };
     case "Authorized":
@@ -133,11 +153,25 @@ export function fuelBadge(r: Pick<FuelRequest, "status">): { label: string; pill
   }
 }
 
-/** An engineering draw the HOE may still decide (walk-in sales skip HOE). */
-export const hoeReviewableFuel = (r: Pick<FuelRequest, "status" | "targetType" | "source">) =>
-  r.status === "Requested" && r.source === "Internal Use" && Boolean(r.targetType);
+/**
+ * THE STORE'S DIESEL IS ENGINEERING'S FIRST (owner word, 24 Nov 2026).
+ *
+ * "It is only store request that goes to head of engineering for approval.
+ * Diesel request from operations department should go directly to TM." The old
+ * test — every `Internal Use` draw — parked Operations' diesel at a desk it
+ * never needed; the API now stamps the honest answer on the row.
+ */
+export const hoeReviewableFuel = (
+  r: Pick<FuelRequest, "status" | "targetType" | "source"> & {
+    raisedByPartner?: boolean;
+    awaitingEngineering?: boolean;
+  },
+) => r.status === "Requested" && r.awaitingEngineering === true;
 
-/** A draw the Transfer Manager may still authorise. */
-export const tmAuthorizableFuel = (r: Pick<FuelRequest, "status" | "targetType" | "source">) =>
-  r.status === "HOE Approved" ||
-  (r.status === "Requested" && (r.source !== "Internal Use" || !r.targetType));
+/** A draw the Transport Manager may still authorise — everything Engineering cleared, plus what never needed it. */
+export const tmAuthorizableFuel = (
+  r: Pick<FuelRequest, "status" | "targetType" | "source"> & {
+    raisedByPartner?: boolean;
+    awaitingEngineering?: boolean;
+  },
+) => r.status === "HOE Approved" || (r.status === "Requested" && r.awaitingEngineering !== true);

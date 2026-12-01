@@ -58,7 +58,7 @@ function AuthShell({ children }: { children: ReactNode }) {
           </div>
         </div>
         <p className="text-[11.41px] font-[400] leading-normal text-white/70 uppercase tracking-[0.4px]">
-          {(tenantName || "PETROLINE").toUpperCase()} FLEET OPERATION PORTAL | POWERED BY FLEETOPSX
+          {(tenantName || "PETROLINE").toUpperCase()} FLEET OPERATION PORTAL | POWERED BY FORAH TECHNOLOGY
         </p>
       </div>
 
@@ -160,7 +160,7 @@ function ForgotPasswordPage() {
           </form>
 
           <div className="h-px bg-[#e2e5e9]" />
-          <p className="text-center text-[11.41px] font-[400] uppercase tracking-[0.4px] text-[#5c6470]">POWERED BY FLEETOPSX</p>
+          <p className="text-center text-[11.41px] font-[400] uppercase tracking-[0.4px] text-[#5c6470]">POWERED BY FORAH TECHNOLOGY</p>
         </div>
       </AuthShell>
     );
@@ -220,7 +220,7 @@ function ForgotPasswordPage() {
         </form>
 
         <div className="h-px bg-[#e2e5e9]" />
-        <p className="text-center text-[11.41px] font-[400] uppercase tracking-[0.4px] text-[#5c6470]">POWERED BY FLEETOPSX</p>
+        <p className="text-center text-[11.41px] font-[400] uppercase tracking-[0.4px] text-[#5c6470]">POWERED BY FORAH TECHNOLOGY</p>
       </div>
     </AuthShell>
   );

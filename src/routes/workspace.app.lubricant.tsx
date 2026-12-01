@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { authService, lubricantService } from "@/lib/fleetopsx/services";
 import { useAutoRefresh } from "@/lib/fleetopsx/use-auto-refresh";
 import { PAGE_SIZE } from "@/lib/fleetopsx/pagination";
+import { matchesFields } from "@/lib/fleetopsx/search-match";
 import {
   approvalGate,
   csvStamp,
@@ -44,6 +45,17 @@ const ALLOWED = [
 ];
 
 export const Route = createFileRoute("/workspace/app/lubricant")({
+  /**
+   * ?draw=<id> — WHICH TANK DRAW THE BELL SENT HIM FOR (18 Nov 2026).
+   *
+   * The HOE-validated notification used to open /active-dispatch/<draw id>, a
+   * dispatch page that has no such dispatch and no authorise control on it. It
+   * now opens this board and names the draw, so the row is highlighted and
+   * scrolled to instead of the reader hunting for it.
+   */
+  validateSearch: (search: Record<string, unknown>): { draw?: string } => ({
+    draw: typeof search.draw === "string" && search.draw ? search.draw : undefined,
+  }),
   beforeLoad: () => {
     if (typeof window === "undefined") return;
     if (!authService.getRoles().some((r: string) => ALLOWED.includes(r))) {
@@ -123,6 +135,8 @@ function StatBox({
 }
 
 function LubricantReportPage() {
+  // Read unconditionally (a hook cannot sit after the role branch below).
+  const { draw: focusDraw } = Route.useSearch();
   const [overview, setOverview] = useState<LubricantOverview | null>(null);
   const [rows, setRows] = useState<LubricantDisbursalRow[]>([]);
   const [loading, setLoading] = useState(true);
@@ -193,19 +207,19 @@ function LubricantReportPage() {
       if (want.length && !want.includes(company.toLowerCase())) return false;
       if (!q) return true;
       const v = resolveVehicle(row);
-      return [
-        row.reference,
-        v.capNumber,
-        v.plate,
-        v.driverName,
-        v.bodyType,
-        row.fuelType,
-        company,
-        row.dropoff,
-      ].some((value) =>
-        String(value ?? "")
-          .toLowerCase()
-          .includes(q),
+      // A truck code is matched as a code: P092 finds P092's draws only.
+      return matchesFields(
+        [
+          row.reference,
+          v.capNumber,
+          v.plate,
+          v.driverName,
+          v.bodyType,
+          row.fuelType,
+          company,
+          row.dropoff,
+        ],
+        query,
       );
     });
   }, [rows, query, range, companies]);
@@ -234,10 +248,10 @@ function LubricantReportPage() {
    * The board below is the department's: it asks what was pumped and hands
    * litres out. He needs the other side of the counter — what each tank holds,
    * what it was bought for and drawn against, and every litre the department
-   * logged for him to endorse or flag. Same route, same data, different job:
+   * logged. Same route, same data, different job:
    * placed after every hook so the hook order never depends on the role.
    */
-  if (isTm) return <TmLubricant />;
+  if (isTm) return <TmLubricant focusDraw={focusDraw} />;
 
   return (
     <div className="flex w-full flex-col gap-5 bg-[#F1F2F4] p-4 pb-28 md:gap-[30px] md:p-[30px] md:pb-[30px]">

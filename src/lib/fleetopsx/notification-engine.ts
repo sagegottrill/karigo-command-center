@@ -22,7 +22,11 @@ import type { Notification } from "./types";
 const STATE_KEY = "fleetopsx_notif_engine_state";
 const LOCK_KEY = "fleetopsx_notif_alert_lock";
 const POLL_MS = 10_000;
-const MAX_IDS = 200;
+// The list route answers with up to 300 rows per poll, so a 200-id memory forgot
+// rows that were still inside the window — and re-announced them next poll.
+const MAX_IDS = 1200;
+/** One bubble for the bell, replaced in place rather than stacked. */
+const TOAST_ID = "fleetopsx:new-notifications";
 
 type EngineState = { lastTs: number; ids: string[] };
 
@@ -162,24 +166,41 @@ async function pollOnce() {
     const nextState: EngineState = { ids: [...known, ...items.map((n) => n.id)], lastTs: Math.max(state.lastTs, maxCreated) };
     saveState(nextState);
 
-    if (fresh.length > 0 && claimAlertLock()) {
+    /*
+     * ONE BUBBLE, REPLACED IN PLACE — NEVER A STACK (18 Nov 2026).
+     *
+     * This used to pop a toast per new row (three of them) plus a "97 more"
+     * overflow bubble, every ten seconds: a hundred-item backlog announced
+     * itself as 97/116/297 more, each bubble stacking on the last. Three things
+     * made it repeat. The known-id memory held 200 ids while the list returns
+     * 300, so rows fell out of memory and were announced AGAIN. The chime and
+     * the toasts fired on every return to the tab, because the focus handler
+     * re-polled and treated the whole window as new. And nothing coalesced the
+     * batch.
+     *
+     * Now: a stable toast id replaces the previous bubble, only the count and
+     * the newest item are announced, and nothing is announced while the tab is
+     * in the background (the badge still updates).
+     */
+    const canAnnounce = typeof document === "undefined" || document.visibilityState === "visible";
+    const newest = [...fresh].sort((a, b) => created(b) - created(a))[0];
+    if (newest && fresh.length > 0 && canAnnounce && claimAlertLock()) {
       playNotificationChime();
-      for (const n of fresh.slice(0, 3)) {
-        toast(n.title || "New notification", {
-          description: [n.body, timeLabel((n as Notification & { createdAt?: string }).createdAt ?? n.time)]
-            .filter(Boolean)
-            .join(" · "),
-        });
-      }
-      if (fresh.length > 3) {
-        toast(`${fresh.length - 3} more new notification${fresh.length - 3 === 1 ? "" : "s"}`, {
-          description: "Open the Notification Center to review them.",
+      const stamp = timeLabel((newest as Notification & { createdAt?: string }).createdAt ?? newest.time);
+      toast(
+        fresh.length === 1 ? newest.title || "New notification" : `${fresh.length} new notifications`,
+        {
+          id: TOAST_ID,
+          description:
+            fresh.length === 1
+              ? [newest.body, stamp].filter(Boolean).join(" · ")
+              : `Latest: ${newest.title}${newest.body ? ` — ${newest.body}` : ""} · ${stamp}`,
           // The X was demanded in writing (Fortune, 4 Nov 2026): a toast stack
           // with no way to clear it sits on the screen like an open question.
           action: { label: "Open center", onClick: () => goCenter?.() },
-          duration: 12_000,
-        });
-      }
+          duration: 8_000,
+        },
+      );
     }
 
     applyTitleBadge(items.filter((n) => !n.read).length);

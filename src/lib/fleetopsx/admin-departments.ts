@@ -3,6 +3,8 @@ import { authService } from "@/lib/fleetopsx/services";
 /** Figma 93:1374 / 42:700 Workplace List labels (+ Tracking Ops department). */
 export const ADMIN_DEPARTMENTS = [
   "Transport Admin",
+  // THE MD'S SEAT: a read-only login whose only page is the widescreen wall.
+  "Fleet Director",
   "Fleet Operations",
   "Fleet Field Operations",
   "Tracking Operations",
@@ -28,6 +30,9 @@ export function departmentToRoleKey(department: string): string {
   switch (department) {
     case "Transport Admin":
       return "Transport Manager";
+    // The boardroom seat — the wall and nothing else.
+    case "Fleet Director":
+      return "Fleet Director";
     case "Fleet Operations":
     case "Fuel Management":
       return "Fleet Operations";
@@ -95,6 +100,7 @@ const DEPARTMENT_ROLE_ALIASES: Record<string, string[]> = {
   "Fuel Management": ["Fleet Operations", "Fuel Manager", "Lubricant"],
   Maintenance: ["Engineering", "Engineering and Maintenance", "Engineering & Maintenance"],
   "Head of Engineering": ["Head of Engineering", "Engineering Manager"],
+  "Fleet Director": ["Fleet Director", "MD", "Managing Director"],
   "Parts and Store": ["Parts & Store", "Parts and Store"],
   Procurement: [
     "Procurement",

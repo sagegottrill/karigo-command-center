@@ -51,7 +51,12 @@ import {
   type TicketImageInput,
 } from "@/lib/fleetopsx/ticket-image";
 import type { Driver, Trip } from "@/lib/fleetopsx/types";
-import { toPartnerUiStatus, type PartnerUiStatus } from "@/lib/fleetopsx/status-buckets";
+import {
+  isPartnerEditableStatus,
+  isPartnerWithdrawable,
+  toPartnerUiStatus,
+  type PartnerUiStatus,
+} from "@/lib/fleetopsx/status-buckets";
 import { csvCell } from "@/lib/fleetopsx/csv";
 import { cn } from "@/lib/utils";
 
@@ -63,7 +68,10 @@ export const Route = createFileRoute("/workspace/customer-portal/_auth/$requestI
    * and having to notice the Modify button.
    */
   validateSearch: (search: Record<string, unknown>) => ({
-    edit: search.edit === "1" ? "1" : undefined,
+    // Loose on purpose: the router hands `?edit=1` back as the NUMBER 1, so a
+    // `=== "1"` test dropped the flag and stripped the query — the "Correct &
+    // Resend" action then opened a read-only ticket with the form closed.
+    edit: String(search.edit ?? "") === "1" ? ("1" as const) : undefined,
   }),
   component: PartnerRequestDetailsPage,
 });
@@ -102,6 +110,9 @@ function partnerStatusClass(status: PartnerUiStatus) {
       return "bg-[#CB30E0] text-white";
     case "Completed":
       return "bg-[#34C759] text-white";
+    case "Deleted":
+      // Withdrawn by the partner before approval.
+      return "border border-[#C4CAD2] bg-[#F1F2F4] text-[#5C6470]";
     default: {
       const _exhaustive: never = status;
       return _exhaustive;
@@ -256,7 +267,7 @@ function SectionActions({ onDelete }: { onDelete: () => void }) {
         onClick={onDelete}
         className="flex h-10 w-[132px] items-center justify-center rounded bg-[#ED351D] hover:bg-[#d62e19] px-3 text-[14px] font-medium tracking-[0.4px] text-white"
       >
-        Delete Request
+        Cancel Request
       </button>
     </div>
   );
@@ -385,10 +396,28 @@ function PartnerRequestDetailsPage() {
     };
   }, [trip?.id]);
 
-  // The operations thread for THIS dispatch, shared with the Transport Manager,
-  // Fleet Operations and Tracking. The server scopes the list to the partner's
-  // own company, so this can only ever resolve one of their own conversations.
-  const [chatThread, setChatThread] = useState<ChatThread | null>(null);
+  // EVERY conversation this partner holds on THIS dispatch — one thread per
+  // member of staff (P2P, 17 Nov 2026: a dispatch is no longer one room that
+  // every seat types into). The page used to keep only the thread with the
+  // newest word, which silently hid every other thread a colleague had opened.
+  // All of them are kept now, the newest opens first, and the partner can pick
+  // any of the others from the list above the panel.
+  const [chatThreads, setChatThreads] = useState<ChatThread[]>([]);
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+  // The poll must not reset the partner's choice on every tick, so the current
+  // selection is read from a ref rather than from the effect's closure.
+  const activeThreadRef = useRef<string | null>(null);
+  useEffect(() => {
+    activeThreadRef.current = activeThreadId;
+  }, [activeThreadId]);
+
+  const markThreadRead = (thread: ChatThread) => {
+    if (!thread.unread) return;
+    void chatService.markRead(thread.id).catch(() => {});
+    setChatThreads((prev) => prev.map((t) => (t.id === thread.id ? { ...t, unread: 0 } : t)));
+    window.dispatchEvent(new Event("fleetopsx:badges-refresh"));
+  };
+
   useEffect(() => {
     if (!trip?.id) return;
     let cancelled = false;
@@ -397,10 +426,17 @@ function PartnerRequestDetailsPage() {
         .list()
         .then((threads) => {
           if (cancelled) return;
-          const mine = threads.find((t) => t.tripId === trip.id) ?? null;
-          setChatThread(mine ? { ...mine, trip, name: mine.name } : null);
-          if (mine?.unread) {
-            void chatService.markRead(mine.id).catch(() => {});
+          const mine = threads
+            .filter((t) => t.tripId === trip.id)
+            .sort((a, b) => String(b.lastAt ?? "").localeCompare(String(a.lastAt ?? "")))
+            .map((t) => ({ ...t, trip, name: t.name }));
+          setChatThreads(mine);
+          const keep = activeThreadRef.current;
+          const active = mine.find((t) => t.id === keep) ?? mine[0] ?? null;
+          setActiveThreadId(active?.id ?? null);
+          // Reading is per person and per thread: only the one on screen clears.
+          if (active?.unread) {
+            void chatService.markRead(active.id).catch(() => {});
             window.dispatchEvent(new Event("fleetopsx:badges-refresh"));
           }
         })
@@ -413,6 +449,11 @@ function PartnerRequestDetailsPage() {
       window.clearInterval(id);
     };
   }, [trip?.id]);
+
+  const chatThread = useMemo(
+    () => chatThreads.find((t) => t.id === activeThreadId) ?? chatThreads[0] ?? null,
+    [chatThreads, activeThreadId],
+  );
 
   // Loading sites the request was raised with — the Loading step breaks down
   // per site for multiple-loading requests, not just as free-form checkpoints.
@@ -508,9 +549,11 @@ function PartnerRequestDetailsPage() {
   const canConfirmArrival = trip
     ? ["En Route", "Loaded", "Scheduled", "Delayed"].includes(trip.status)
     : false;
-  // Withdrawable only while the request is still pending — the server refuses a
-  // partner delete once the TM or Fleet Ops has acted on it.
-  const canDelete = trip ? ["Requested", "Awaiting Approval"].includes(trip.status) : false;
+  // Withdrawable until a truck or driver is on the request — one shared rule
+  // with the dashboard and the server, so this page cannot offer a button the
+  // API refuses (it used to be stricter than the dashboard and hid Cancel on a
+  // Seen request that the server would still have accepted).
+  const canDelete = trip ? isPartnerWithdrawable(trip) : false;
   /**
    * A partner owns the request UNTIL THE TRUCK IS ON THE ROAD.
    *
@@ -520,8 +563,7 @@ function PartnerRequestDetailsPage() {
    * server already accepted those edits and reopened the request for approval.
    * Everything up to (not including) transit is still theirs to correct.
    */
-  const PRE_TRANSIT = ["Requested", "Awaiting Approval", "Approved", "Approved for Dispatch", "Scheduled"];
-  const canModify = trip ? PRE_TRANSIT.includes(trip.status) : false;
+  const canModify = isPartnerEditableStatus(trip?.status);
 
   const openModifyModal = () => {
     if (!trip) return;
@@ -547,8 +589,22 @@ function PartnerRequestDetailsPage() {
   const autoEditDone = useRef(false);
   const search = Route.useSearch();
   useEffect(() => {
-    if (autoEditDone.current || search.edit !== "1" || !trip) return;
-    if (!["Requested", "Awaiting Approval"].includes(trip.status)) return;
+    if (autoEditDone.current || !trip) return;
+    let askedToEdit = search.edit === "1";
+    // The dashboard also leaves the request in sessionStorage with an "open the
+    // form" mark — that is the route the "Edit Request"/"Correct & Resend"
+    // actions actually travel by.
+    try {
+      const key = `fleetopsx_partner_edit_${trip.id}`;
+      if (sessionStorage.getItem(key) === "1") {
+        askedToEdit = true;
+        sessionStorage.removeItem(key);
+      }
+    } catch {
+      /* ignore quota */
+    }
+    if (!askedToEdit) return;
+    if (!isPartnerEditableStatus(trip.status)) return;
     autoEditDone.current = true;
     openModifyModal();
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -797,7 +853,7 @@ function PartnerRequestDetailsPage() {
                   type="button"
                   onClick={() => setDeleteOpen(true)}
                   className="grid size-8 place-items-center rounded"
-                  aria-label="Delete request"
+                  aria-label="Cancel request"
                 >
                   <Trash2 className="size-[22px] text-[#ED351D]" />
                 </button>
@@ -1077,6 +1133,13 @@ function PartnerRequestDetailsPage() {
                                     })}
                                   </span>
                                 ) : null}
+                                {/* Same author the TM's board and history show,
+                                    read from the checkpoint's own loggedBy. */}
+                                {cp.logged && cp.by ? (
+                                  <span className="text-[10px] text-[rgba(92,100,112,0.6)]">
+                                    logged by {cp.by}
+                                  </span>
+                                ) : null}
                                 {cp.logged && cp.key === latestDotKey ? (
                                   <span className="rounded bg-[#0ACF83]/10 px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-[0.4px] text-[#0ACF83]">
                                     Latest
@@ -1107,10 +1170,60 @@ function PartnerRequestDetailsPage() {
                     dispatch.
                   </p>
                 </div>
+                {/*
+                 * EVERY THREAD ON THIS DISPATCH (17 Nov 2026).
+                 *
+                 * A partner can be talking to several members of staff at once,
+                 * each in their own thread; the page used to auto-open only the
+                 * newest and leave the rest unreachable. The list names every
+                 * thread, marks the unread ones, and opens the one clicked.
+                 */}
+                {chatThreads.length > 1 ? (
+                  <div className="flex w-full flex-wrap items-center gap-2 border-b border-[#E2E5E9] px-5 py-2.5 sm:px-[30px]">
+                    <span className="text-[11px] font-semibold uppercase tracking-[0.5px] text-[#8E95A1]">
+                      Conversations ({chatThreads.length})
+                    </span>
+                    {chatThreads.map((thread) => {
+                      const open = thread.id === chatThread?.id;
+                      return (
+                        <button
+                          key={thread.id}
+                          type="button"
+                          onClick={() => {
+                            setActiveThreadId(thread.id);
+                            markThreadRead(thread);
+                          }}
+                          aria-pressed={open}
+                          title={thread.subtitle || thread.name}
+                          className={
+                            open
+                              ? "flex items-center gap-1.5 rounded-full border border-[#1B2432] bg-[#1B2432] px-2.5 py-1 text-[12px] font-medium text-white"
+                              : "flex items-center gap-1.5 rounded-full border border-[#E2E5E9] bg-white px-2.5 py-1 text-[12px] font-medium text-[#344256] hover:bg-[#F7F8FA]"
+                          }
+                        >
+                          {thread.name || "Petroline"}
+                          {thread.unread > 0 ? (
+                            <span
+                              className={`grid h-4 min-w-4 place-items-center rounded-full px-1 text-[10px] font-semibold ${
+                                open ? "bg-white text-[#1B2432]" : "bg-[#ED351D] text-white"
+                              }`}
+                            >
+                              {thread.unread > 9 ? "9+" : thread.unread}
+                            </span>
+                          ) : null}
+                        </button>
+                      );
+                    })}
+                  </div>
+                ) : null}
                 <div className="p-5 sm:px-[30px]">
                   <TripChatPanel
                     thread={chatThread}
-                    onThreadChange={(updated) => setChatThread({ ...updated, trip })}
+                    onThreadChange={(updated) =>
+                      setChatThreads((prev) =>
+                        prev.map((t) => (t.id === updated.id ? { ...updated, trip } : t)),
+                      )
+                    }
                     heightClass="h-[460px]"
                     placeholder="Ask about this dispatch…"
                   />
@@ -1379,8 +1492,9 @@ function PartnerRequestDetailsPage() {
             <div className="mb-4 grid size-[60px] place-items-center rounded-lg border-2 border-[#ED351D]">
               <span className="text-[24px] font-semibold text-[#ED351D]">!</span>
             </div>
-            <p className="mb-8 max-w-[200px] text-[14px] font-medium text-[#5C6470]">
-              Are you sure you want to delete this request?
+            <p className="mb-8 max-w-[220px] text-[14px] font-medium text-[#5C6470]">
+              Cancel this request? It leaves your list, and the Transport Manager sees it was
+              withdrawn by you.
             </p>
             <div className="flex w-full justify-center gap-4">
               <button
@@ -1388,7 +1502,7 @@ function PartnerRequestDetailsPage() {
                 onClick={() => setDeleteOpen(false)}
                 className="h-10 flex-1 text-[14px] font-medium text-[#ED351D]"
               >
-                Cancel
+                Keep it
               </button>
               <button
                 type="button"

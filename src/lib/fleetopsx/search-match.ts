@@ -35,6 +35,52 @@ export function matchesQuery(haystack: string, query: string): boolean {
 }
 
 /**
+ * Search a row FIELD BY FIELD, and treat a typed asset code as a code.
+ *
+ * The fleet desk types a truck number — `P092`, `B021`, `KRD987YM` — and means
+ * that truck, not every row whose text happens to contain those characters
+ * (owner word, 24 Nov 2026: "I put P092, it is supposed to show only truck
+ * P092"). `matchesQuery` compares one glued-together string, so a code could
+ * match inside a longer code or across the join between two fields.
+ *
+ * Here every word the reader types must match one of the row's OWN fields:
+ *  · a code (letters + digits, or a bare number) must BE a field, or be the
+ *    beginning of one — `P09` finds `P092`, `P092` never finds `SP0924`;
+ *  · a plain word (a location, a body type, a driver) still matches anywhere
+ *    in a field, so "depot" and "full sided" keep working.
+ */
+export function matchesFields(
+  fields: Array<string | null | undefined>,
+  query: string,
+): boolean {
+  const tokens = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  if (!tokens.length) return true;
+  const plain = fields.map((f) => String(f ?? "").toLowerCase());
+  const keys = plain.map(searchKey);
+  // Every word of every field, so a code that sits inside a label — the card
+  // reads "Head P092", the ticket stores the plate — is still that code.
+  const words = plain.flatMap((p) => p.split(/[^a-z0-9]+/)).filter(Boolean);
+  return tokens.every((token) => {
+    const loose = searchKey(token);
+    if (!loose) return false;
+    const hasLetter = /[a-z]/.test(loose);
+    const hasDigit = /\d/.test(loose);
+    if (hasLetter && hasDigit) {
+      // A truck number: the whole code, the start of a field that is a code, or
+      // a word of a label. Never a fragment inside a longer code, and never two
+      // fields read as one string.
+      return keys.some((k) => k === loose || k.startsWith(loose)) || words.includes(loose);
+    }
+    if (!hasLetter && hasDigit) {
+      // A bare number (a salary number, part of a plate): allow it anywhere in
+      // one field, so "987" still finds KRD987YM.
+      return plain.some((p) => p.includes(token));
+    }
+    return plain.some((p) => p.includes(token));
+  });
+}
+
+/**
  * The searchable text for one dispatch: request id, partner, consignee, cargo,
  * the truck's own numbers (cap code and plate, as the operators say them), the
  * tail, the driver and both ends of the run.

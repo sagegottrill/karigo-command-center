@@ -1,9 +1,13 @@
+import { REQUEST_AUTHORIZE_ROLES } from "@/lib/fleetopsx/engineering-helpers";
+import { poReference } from "@/lib/fleetopsx/display-ids";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import {
   ArrowLeft,
+  BatteryCharging,
   ChevronLeft,
   ChevronRight,
   CircleDollarSign,
+  Disc3,
   Droplet,
   Package,
   Printer,
@@ -21,17 +25,16 @@ import {
   inventoryService,
   procurementService,
 } from "@/lib/fleetopsx/services";
-import { asList, mapProcurement } from "@/lib/fleetopsx/live-api";import type { InventoryItem, ProcurementRequest } from "@/lib/fleetopsx/types";
+import { asList, mapProcurement } from "@/lib/fleetopsx/live-api";import type { InventoryItem, InventoryMovement, ProcurementRequest } from "@/lib/fleetopsx/types";
 import { cn } from "@/lib/utils";
 
 /**
  * The Transport Manager's Store Inventory — the approved Figma design:
  *
- *  - "Store Inventory" (default) — the Requests Listing: every procurement
- *    request awaiting his authorisation, tabbed by what the buy is for
- *    (Parts / Lubricants / Tyre & Rims), each card carrying its procurement
- *    note, quantity, price and the Reject Request / Authorize Approval
- *    actions — plus a per-PO print sheet.
+ *  - "Store Inventory" (default) — the figures, every line on the shelf and
+ *    the items-released report. The purchase-order approval listing that used
+ *    to sit here was removed: the Transport Manager no longer authorises POs
+ *    from the store screen.
  *  - "Parts Inventory Listing" — the store shelf as card tiles under the same
  *    three families, with the All Categories and All Stock Levels filters.
  *
@@ -45,12 +48,24 @@ import { cn } from "@/lib/utils";
  * product — OIL-GRS-206, greases, coolants — → Lubricants, the rest → Parts).
  * The same rule sorts the shelf, so the tabs stay honest as intake arrives.
  */
+/** What the shelf is worth per unit — the blend the trucks are charged. */
+const blendedOf = (item: InventoryItem) => Number(item.currentWac ?? 0) || Number(item.unitCost ?? 0);
+/** What a new buy costs today: the last delivery's own price. */
+const lastBuyOf = (item: InventoryItem) => Number(item.lastPurchasePrice ?? 0);
+/** Dearer than the shelf reads red, cheaper reads green, unknown stays quiet. */
+const lastBuyTone = (item: InventoryItem) => {
+  const last = lastBuyOf(item);
+  const blended = blendedOf(item);
+  if (!(last > 0) || !(blended > 0)) return "text-[#8E95A1]";
+  return last > blended ? "text-[#C6432A]" : last < blended ? "text-[#127A45]" : "text-[#344256]";
+};
+
 export const Route = createFileRoute("/workspace/app/part-inventory")({
   beforeLoad: () => {
     if (typeof window === "undefined") return;
     // The Transport Manager's Store Inventory desk; Platform Admin has the same
     // authority (the role pair everywhere the TM decides is enforced).
-    if (!authService.getRoles().some((r: string) => ["Transport Manager", "Platform Admin"].includes(r))) {
+    if (!authService.getRoles().some((r: string) => REQUEST_AUTHORIZE_ROLES.includes(r))) {
       window.location.assign("/workspace/app/unauthorized");
     }
   },
@@ -86,6 +101,52 @@ const DETAILS_LABEL: Record<Tab, string> = {
 };
 
 /* ------------------------------------------------------------ classification */
+
+/**
+ * THE FIVE PILES THE STORE'S MONEY SITS IN — the Transport Manager's figures.
+ *
+ * The strip used to show four numbers that did not add up to the total (tyres
+ * and rims were one tile, batteries had nowhere to go, so a battery counted as
+ * a spare part). A shelf is spare parts, tyres, lubricant, batteries and rims,
+ * and the five now sum to the total valuation printed beside them.
+ */
+type ShelfFamily = "parts" | "tyres" | "lubricants" | "battery" | "rim";
+
+const SHELF_FAMILIES: ShelfFamily[] = ["parts", "tyres", "lubricants", "battery", "rim"];
+
+const SHELF_LABEL: Record<ShelfFamily, string> = {
+  parts: "Spare Parts",
+  tyres: "Tyres",
+  lubricants: "Lubricant",
+  battery: "Battery",
+  rim: "Rim",
+};
+
+const BATTERY_RX = /batter/i;
+/** A rim word on its own — "rim", "rims", "wheel" — never the "& rims" of a tyre line. */
+const RIM_RX = /\brims?\b|\bwheels?\b/i;
+
+/** Which of the five piles a shelf line belongs to. */
+function familyOfItem(item: { sku: string; name: string; category: string }): ShelfFamily {
+  const haystack = `${item.category} ${item.name} ${item.sku}`;
+  // Lubricant first: an oil's SKU carries its own key and never a tyre word.
+  if (LUBE_SKU_RX.test(item.sku) || LUBE_TEXT_RX.test(`${item.category} ${item.name}`)) return "lubricants";
+  if (BATTERY_RX.test(haystack)) return "battery";
+  // A tyre line that also names rims is a TYRE; the rim pile is the lone rim.
+  if (TYRE_RX.test(haystack)) return "tyres";
+  if (RIM_RX.test(haystack)) return "rim";
+  return "parts";
+}
+
+/** How the shelf list is ordered — the Transport Manager's own sort. */
+type ShelfSort = "name" | "category" | "stock" | "value";
+
+const SHELF_SORT_LABEL: Record<ShelfSort, string> = {
+  name: "Part name (A–Z)",
+  category: "Category (A–Z)",
+  stock: "Quantity (high → low)",
+  value: "Value (high → low)",
+};
 
 const TYRE_RX = /tyre|tire|\brim/i;
 const LUBE_SKU_RX = /^(oil|grs|grease|lub|lube|hyd|coolant|atf|ep2|ep 2|2t|4t|sae)/i;
@@ -124,6 +185,8 @@ function classOfPo(po: ProcurementRow, items: InventoryItem[]): Tab {
 
 const REQ_PAGE_SIZE = 9;
 const LIST_PAGE_SIZE = 12;
+/** The full shelf on one screen: a working block, not a paged crawl. */
+const SHELF_PAGE_SIZE = 30;
 
 function toCsv(rows: string[][]) {
   return rows
@@ -188,14 +251,30 @@ function PartInventoryPage() {
   const [stockLevel, setStockLevel] = useState<"all" | "low" | "normal" | "zero">("all");
   const [page, setPage] = useState(0);
 
+  // The store list under the figures — every line, big enough to work in.
+  const [shelfFamily, setShelfFamily] = useState<"" | ShelfFamily>("");
+  const [shelfQuery, setShelfQuery] = useState("");
+  const [shelfSort, setShelfSort] = useState<ShelfSort>("category");
+  const [shelfPage, setShelfPage] = useState(0);
+
+  // The release report — what left the shelf, over a period the TM chooses.
+  const [moves, setMoves] = useState<InventoryMovement[]>([]);
+  const [releaseRange, setReleaseRange] = useState<"week" | "month" | "custom">("week");
+  const [releaseFrom, setReleaseFrom] = useState("");
+  const [releaseTo, setReleaseTo] = useState("");
+
   const load = async () => {
-    const [store, rawPoes] = await Promise.all([
+    const [store, rawPoes, rawMoves] = await Promise.all([
       inventoryService.list().catch(() => [] as InventoryItem[]),
       procurementService
         .list()
         .then((res) => asList(res) as Record<string, unknown>[])
         .catch(() => []),
+      // The release report reads the ledger itself: what the store handed out,
+      // when, to which truck. One fetch, filtered on the page by period.
+      inventoryService.movements().catch(() => [] as InventoryMovement[]),
     ]);
+    setMoves(rawMoves);
     setItems(store);
     // Normalised rows keep the review fields the API writes beside a PO:
     // vendor (also the rejection reason), kind and the agreed unit price.
@@ -236,12 +315,26 @@ function PartInventoryPage() {
         categories: new Set(parts.map((i) => i.category).filter(Boolean)).size,
       },
       tyres: { units: units(tyres), value: value(tyres) },
+      // The five piles that make up the total, in the order the strip reads.
+      shelf: SHELF_FAMILIES.map((family) => {
+        const list = items.filter((i) => familyOfItem(i) === family);
+        return { family, units: units(list), value: value(list), lines: list.length };
+      }),
     };
   }, [items]);
 
   /* ----------------------------------------------------- REQUESTS LISTING */
 
-  const isOpen = (p: ProcurementRow) => !["Sourcing", "Procured", "Rejected"].includes(String(p.status));
+  /**
+   * WHAT THE TRANSPORT MANAGER IS ASKED TO SIGN — nothing else.
+   *
+   * A store ticket that cannot be filled on the shelf does not become a request
+   * on the manager's desk; it becomes a task on PROCUREMENT's desk, which finds
+   * a vendor, prices the part and only then puts the PO in front of him. So his
+   * board reads only what Procurement has submitted (`Awaiting TM Approval`).
+   * Drafts — Requested / Sourcing / Queried — stay with the buying desk.
+   */
+  const isOpen = (p: ProcurementRow) => String(p.status) === "Awaiting TM Approval";
 
   const ordersByTab = useMemo(() => {
     const grouped: Record<Tab, ProcurementRow[]> = { parts: [], lubricants: [], tyres: [] };
@@ -276,7 +369,7 @@ function PartInventoryPage() {
       ["Date", "PO", "Family", "Requested by", "Part", "Qty", "Unit Price", "Status"],
       ...pendingOrders.map((p) => [
         String(p.date).slice(0, 10),
-        `PO-${p.id.slice(0, 6).toUpperCase()}`,
+        poReference(p),
         TAB_LABEL[classOfPo(p, items)],
         p.vendor || "Inventory",
         p.partName,
@@ -293,7 +386,7 @@ function PartInventoryPage() {
       toast.error("The print sheet could not be opened — allow pop-ups.");
       return;
     }
-    const po = `PO-${order.id.slice(0, 6).toUpperCase()}`;
+    const po = poReference(order);
     win.document.write(`<!doctype html><html><head><title>${po}</title>
       <style>body{font-family:system-ui,sans-serif;padding:32px;color:#1B2432}
       h1{font-size:20px;margin:0 0 4px}table{width:100%;border-collapse:collapse;margin-top:16px}
@@ -311,16 +404,16 @@ function PartInventoryPage() {
   };
 
   const decidePo = async (order: ProcurementRow, approve: boolean) => {
-    const po = `PO-${order.id.slice(0, 6).toUpperCase()}`;
+    const po = poReference(order);
     if (!approve) {
       const reason = (window.prompt(`Why is ${po} for ${order.partName} rejected? Attached to the record.`) ?? "").trim();
       if (!reason) return;
       setSavingId(order.id);
       try {
-        // Rejected PO frees the requisition line it grew from so the workshop
-        // sees its ask was refused, with the reason the TM gave.
-        await procurementService.update(order.id, { status: "Rejected", vendor: reason });
-        toast.success(`${po} rejected.`);
+        // Queried back to Procurement with the reason: the buy returns to the
+        // buying desk to be re-priced, and the reason rides on the record.
+        await procurementService.decide(order.id, false, reason);
+        toast.success(`${po} sent back to Procurement.`);
         await load();
       } catch (err) {
         toast.error(err instanceof Error ? err.message : "The rejection was not saved.");
@@ -331,8 +424,8 @@ function PartInventoryPage() {
     }
     setSavingId(order.id);
     try {
-      await procurementService.update(order.id, { status: "Sourcing" });
-      toast.success(`${po} approved — procurement is now sourcing it.`);
+      await procurementService.decide(order.id, true);
+      toast.success(`${po} approved — Procurement may buy it.`);
       await load();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "The approval was not saved.");
@@ -373,6 +466,134 @@ function PartInventoryPage() {
     [listingItems, stockLevel, category],
   );
 
+  /* ------------------------------------------------ ALL STORE ITEMS (shelf) */
+
+  const shelfRows = useMemo(() => {
+    const q = shelfQuery.trim().toLowerCase();
+    const list = items
+      .filter((i) => !shelfFamily || familyOfItem(i) === shelfFamily)
+      .filter((i) => !q || `${i.name} ${i.sku} ${i.category}`.toLowerCase().includes(q));
+    const byName = (a: InventoryItem, b: InventoryItem) => a.name.localeCompare(b.name);
+    if (shelfSort === "category")
+      list.sort((a, b) => String(a.category || "").localeCompare(String(b.category || "")) || byName(a, b));
+    else if (shelfSort === "stock") list.sort((a, b) => b.stock - a.stock);
+    else if (shelfSort === "value") list.sort((a, b) => b.stock * b.unitCost - a.stock * a.unitCost);
+    else list.sort(byName);
+    return list;
+  }, [items, shelfFamily, shelfQuery, shelfSort]);
+
+  const shelfPageCount = Math.max(1, Math.ceil(shelfRows.length / SHELF_PAGE_SIZE));
+  const shelfCurrent = Math.min(shelfPage, shelfPageCount - 1);
+  const shelfPageRows = shelfRows.slice(
+    shelfCurrent * SHELF_PAGE_SIZE,
+    shelfCurrent * SHELF_PAGE_SIZE + SHELF_PAGE_SIZE,
+  );
+  const shelfValue = shelfRows.reduce((s, i) => s + Number(i.stock ?? 0) * Number(i.unitCost ?? 0), 0);
+
+  const shelfCsv = () =>
+    toCsv([
+      ["Part", "SKU", "Pile", "Category", "Quantity", "Blended Cost", "Last Purchase", "Value", "Status"],
+      ...shelfRows.map((i) => [
+        i.name,
+        i.sku,
+        SHELF_LABEL[familyOfItem(i)],
+        i.category,
+        String(i.stock),
+        String(blendedOf(i)),
+        String(lastBuyOf(i)),
+        String(Number(i.stock) * Number(i.unitCost)),
+        i.status,
+      ]),
+    ]);
+
+  /* ------------------------------------------------------ ITEMS RELEASED */
+
+  /** The period the report covers, as real dates — week, month or the TM's own. */
+  const releaseWindow = useMemo(() => {
+    const now = new Date();
+    const end = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 23, 59, 59, 999);
+    let start: Date;
+    if (releaseRange === "week") {
+      start = new Date(end);
+      start.setDate(start.getDate() - 6);
+      start.setHours(0, 0, 0, 0);
+    } else if (releaseRange === "month") {
+      start = new Date(now.getFullYear(), now.getMonth(), 1);
+    } else {
+      start = releaseFrom ? new Date(`${releaseFrom}T00:00:00`) : new Date(0);
+      const custom = releaseTo ? new Date(`${releaseTo}T23:59:59`) : end;
+      return { start, end: Number.isNaN(custom.getTime()) ? end : custom };
+    }
+    return { start, end };
+  }, [releaseRange, releaseFrom, releaseTo]);
+
+  /** What left the shelf in the window: kind Issue, newest first. */
+  const releases = useMemo(() => {
+    const from = releaseWindow.start.getTime();
+    const to = releaseWindow.end.getTime();
+    return moves
+      .filter((m) => m.kind === "Issue")
+      .filter((m) => {
+        const at = new Date(m.actedAt).getTime();
+        return !Number.isNaN(at) && at >= from && at <= to;
+      })
+      .sort((a, b) => String(b.actedAt).localeCompare(String(a.actedAt)));
+  }, [moves, releaseWindow]);
+
+  const releaseUnits = releases.reduce((s, m) => s + Math.abs(Number(m.quantity) || 0), 0);
+  const releaseValue = releases.reduce(
+    (s, m) => s + Math.abs(Number(m.value ?? Math.abs(Number(m.quantity) || 0) * Number(m.unitCost || 0))),
+    0,
+  );
+
+  const releasesCsv = () =>
+    toCsv([
+      ["Date", "Part", "SKU", "Quantity", "Truck", "Released by", "Reference"],
+      ...releases.map((m) => [
+        String(m.actedAt).slice(0, 10),
+        m.itemName,
+        m.sku,
+        String(Math.abs(Number(m.quantity) || 0)),
+        m.truckReg,
+        m.actedBy,
+        m.reference,
+      ]),
+    ]);
+
+  const periodLabel = () =>
+    releaseRange === "week"
+      ? "Last 7 days"
+      : releaseRange === "month"
+        ? releaseWindow.start.toLocaleDateString("en-GB", { month: "long", year: "numeric" })
+        : `${releaseFrom || "start"} → ${releaseTo || "today"}`;
+
+  const printReleases = () => {
+    const win = window.open("", "_blank", "width=820,height=760");
+    if (!win) {
+      toast.error("The report could not be opened — allow pop-ups.");
+      return;
+    }
+    const rows = releases
+      .map(
+        (m) =>
+          `<tr><td>${String(m.actedAt).slice(0, 10)}</td><td>${m.itemName}<br><small>${m.sku}</small></td>` +
+          `<td>${Math.abs(Number(m.quantity) || 0)}</td><td>${m.truckReg || "Store floor"}</td><td>${m.actedBy}</td></tr>`,
+      )
+      .join("");
+    win.document.write(`<!doctype html><html><head><title>Items released — ${periodLabel()}</title>
+      <style>body{font-family:system-ui,sans-serif;padding:32px;color:#1B2432}
+      h1{font-size:20px;margin:0 0 2px}h2{font-size:12px;font-weight:400;color:#5C6470;margin:0 0 14px}
+      table{width:100%;border-collapse:collapse;margin-top:12px}
+      td,th{border:1px solid #E2E5E9;padding:8px;text-align:left;font-size:13px}th{background:#F7F8FA}
+      small{color:#8E95A1}</style></head><body>
+      <h1>Items released from store</h1><h2>${periodLabel()} · ${releases.length} line(s) · ${releaseUnits} unit(s) · ${formatNairaFull(releaseValue)}</h2>
+      <table><tr><th>Date</th><th>Part</th><th>Qty</th><th>Truck</th><th>Released by</th></tr>${rows}</table>
+      <p><small>Petroline Transport Ltd — FleetOpsX</small></p></body></html>`);
+    win.document.close();
+    win.focus();
+    win.print();
+  };
+
   const pageCount = Math.max(1, Math.ceil(filteredItems.length / LIST_PAGE_SIZE));
   const currentPage = Math.min(page, pageCount - 1);
   const pageRows = filteredItems.slice(currentPage * LIST_PAGE_SIZE, currentPage * LIST_PAGE_SIZE + LIST_PAGE_SIZE);
@@ -380,28 +601,40 @@ function PartInventoryPage() {
   /** The complete stock filter as the PRD export engine reads it. */
   const listingCsv = () =>
     toCsv([
-      ["Part", "SKU", "Family", "Category", "Quantity", "Unit Price", "Total Value", "Status"],
+      ["Part", "SKU", "Family", "Category", "Quantity", "Blended Cost", "Last Purchase", "Total Value", "Status"],
       ...filteredItems.map((i) => [
         i.name,
         i.sku,
         LISTING_TAB_LABEL[classOfItem(i)],
         i.category,
         String(i.stock),
-        String(i.unitCost),
+        String(blendedOf(i)),
+        String(lastBuyOf(i)),
         String(Number(i.stock) * Number(i.unitCost)),
         i.status,
       ]),
     ]);
 
   const listingXlsx = () => ({
-    headers: ["Part", "SKU", "Family", "Category", "Quantity", "Unit Price (\u20A6)", "Total Value (\u20A6)", "Status"],
+    headers: [
+      "Part",
+      "SKU",
+      "Family",
+      "Category",
+      "Quantity",
+      "Blended Cost (\u20A6)",
+      "Last Purchase (\u20A6)",
+      "Total Value (\u20A6)",
+      "Status",
+    ],
     rows: filteredItems.map((i) => [
       i.name,
       i.sku,
       LISTING_TAB_LABEL[classOfItem(i)],
       i.category,
       i.stock,
-      i.unitCost,
+      blendedOf(i),
+      lastBuyOf(i),
       Number(i.stock) * Number(i.unitCost),
       i.status,
     ]),
@@ -425,6 +658,15 @@ function PartInventoryPage() {
 
   /* The valuation strip both screens share — PRD §4's exact numbers above
      every read of the store. */
+  /** Each pile's own icon and colour, so the strip reads at a glance. */
+  const FAMILY_STYLE: Record<ShelfFamily, { tone: "green" | "orange" | "blue" | "slate"; icon: ReactNode }> = {
+    parts: { tone: "blue", icon: <Package className="size-4" strokeWidth={2} /> },
+    tyres: { tone: "slate", icon: <Truck className="size-4" strokeWidth={2} /> },
+    lubricants: { tone: "orange", icon: <Droplet className="size-4" strokeWidth={2} /> },
+    battery: { tone: "green", icon: <BatteryCharging className="size-4" strokeWidth={2} /> },
+    rim: { tone: "slate", icon: <Disc3 className="size-4" strokeWidth={2} /> },
+  };
+
   const tiles = [
     {
       label: "Total Store Valuation",
@@ -433,27 +675,13 @@ function PartInventoryPage() {
       tone: "green" as const,
       icon: <CircleDollarSign className="size-4" strokeWidth={2} />,
     },
-    {
-      label: "Lubricants & Oils",
-      value: `${quantityWord(metrics.lube.units)} Units`,
-      caption: `${formatNairaFull(metrics.lube.value)} across ${metrics.lube.categories || 0} categories`,
-      tone: "orange" as const,
-      icon: <Droplet className="size-4" strokeWidth={2} />,
-    },
-    {
-      label: "Spare Parts",
-      value: `${quantityWord(metrics.parts.units)} Units`,
-      caption: `${metrics.parts.categories} SKU categories`,
-      tone: "blue" as const,
-      icon: <Package className="size-4" strokeWidth={2} />,
-    },
-    {
-      label: "Tyres & Rims",
-      value: `${quantityWord(metrics.tyres.units)} Units`,
-      caption: `${formatNairaFull(metrics.tyres.value)} cost valuation`,
-      tone: "slate" as const,
-      icon: <Truck className="size-4" strokeWidth={2} />,
-    },
+    ...metrics.shelf.map((f) => ({
+      label: SHELF_LABEL[f.family],
+      value: formatNairaFull(f.value),
+      caption: `${quantityWord(f.units)} units · ${f.lines} line${f.lines === 1 ? "" : "s"}`,
+      tone: FAMILY_STYLE[f.family].tone,
+      icon: FAMILY_STYLE[f.family].icon,
+    })),
   ];
 
   return (
@@ -471,7 +699,7 @@ function PartInventoryPage() {
         </div>
       ) : null}
 
-      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3 2xl:grid-cols-6">
         {tiles.map((t) => (
           <MetricTile key={t.label} {...t} />
         ))}
@@ -483,7 +711,7 @@ function PartInventoryPage() {
             <div className="flex flex-col gap-[5px]">
               <h2 className="text-[24px] font-medium leading-8 text-[#1B2432]">Store Inventory</h2>
               <p className="text-[11.4px] font-normal uppercase leading-4 tracking-[0.4px] text-[rgba(92,100,112,0.6)]">
-                Review and authorize procurement request from inventory department.
+                What the yard holds — the valuation, every line on the shelf, and what left it.
               </p>
             </div>
             <button
@@ -495,175 +723,158 @@ function PartInventoryPage() {
             </button>
           </div>
 
+          {/* ---------- EVERY LINE IN THE STORE, SORTED THE WAY HE WORKS ---------- */}
           <div className="w-full rounded-xl border border-[#E2E5E9] bg-white p-5 shadow-[0px_4px_16px_rgba(12,12,13,0.05)]">
-            <div className="mb-5 flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E5E9] pb-4">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E5E9] pb-4">
               <div className="flex items-center gap-3">
-                <h3 className="text-[20px] font-semibold leading-7 tracking-[0.4px] text-[#1B2432]">Requests Listing</h3>
-                <span className="grid h-7 min-w-[28px] place-items-center rounded-[4px] bg-[#ED351D] px-2 text-[13px] font-bold text-white">
-                  {pendingOrders.length}
+                <h3 className="text-[20px] font-semibold leading-7 tracking-[0.4px] text-[#1B2432]">All Store Items</h3>
+                <span className="grid h-7 min-w-[28px] place-items-center rounded-[4px] bg-[#1B2432] px-2 text-[13px] font-bold text-white">
+                  {shelfRows.length.toLocaleString("en-NG")}
                 </span>
+                <span className="text-[12.5px] text-[#5C6470]">{formatNairaFull(shelfValue)} on this view</span>
               </div>
-              <div className="flex flex-wrap items-center gap-3">
-                <div className="relative w-full max-w-[340px]">
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="relative w-full max-w-[260px]">
                   <Search className="pointer-events-none absolute top-1/2 left-3 size-4 -translate-y-1/2 text-[#5C6470]" strokeWidth={1.5} />
                   <input
-                    value={poQuery}
+                    value={shelfQuery}
                     onChange={(e) => {
-                      setPoQuery(e.target.value);
-                      setPoPage(0);
+                      setShelfQuery(e.target.value);
+                      setShelfPage(0);
                     }}
-                    placeholder="Search"
-                    className="h-10 w-full rounded border border-[rgba(92,100,112,0.6)] bg-transparent pr-3 pl-10 text-[14px] tracking-[0.4px] text-[#141A1F] outline-none placeholder:text-[#5C6470]"
+                    placeholder="Search part, SKU or category"
+                    className="h-10 w-full rounded border border-[rgba(92,100,112,0.6)] bg-transparent pr-3 pl-10 text-[13.5px] text-[#141A1F] outline-none placeholder:text-[#5C6470]"
                   />
                 </div>
-                <div className="flex h-10 items-center rounded border border-[#E2E5E9] bg-[#F7F8FA] px-1">
-                  {(["parts", "lubricants", "tyres"] as Tab[]).map((t) => (
-                    <button
-                      key={t}
-                      type="button"
-                      onClick={() => {
-                        setReqTab(t);
-                        setPoPage(0);
-                      }}
-                      className={cn(
-                        "h-8 rounded px-3 text-[13px] font-medium",
-                        reqTab === t ? "bg-white text-[#1B2432] shadow-sm" : "text-[#8E95A1] hover:text-[#344256]",
-                      )}
-                    >
-                      {TAB_LABEL[t]} ({openCounts[t]})
-                    </button>
+                <select
+                  value={shelfFamily}
+                  onChange={(e) => {
+                    setShelfFamily(e.target.value as typeof shelfFamily);
+                    setShelfPage(0);
+                  }}
+                  aria-label="Filter by pile"
+                  className="h-10 min-w-[150px] rounded-lg border border-[#E2E5E9] bg-white px-3 text-[13.5px] font-medium text-[#1B2432] outline-none"
+                >
+                  <option value="">All categories</option>
+                  {SHELF_FAMILIES.map((f) => (
+                    <option key={f} value={f}>
+                      {SHELF_LABEL[f]}
+                    </option>
                   ))}
-                </div>
+                </select>
+                <select
+                  value={shelfSort}
+                  onChange={(e) => {
+                    setShelfSort(e.target.value as ShelfSort);
+                    setShelfPage(0);
+                  }}
+                  aria-label="Sort the shelf"
+                  className="h-10 min-w-[190px] rounded-lg border border-[#E2E5E9] bg-white px-3 text-[13.5px] font-medium text-[#1B2432] outline-none"
+                >
+                  {(Object.keys(SHELF_SORT_LABEL) as ShelfSort[]).map((k) => (
+                    <option key={k} value={k}>
+                      {SHELF_SORT_LABEL[k]}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
 
-            {poRows.length === 0 ? (
+            {shelfPageRows.length === 0 ? (
               <FigmaEmptyState
-                title={`No ${TAB_LABEL[reqTab] === "Tyre & Rims" ? "tyre & rim" : TAB_LABEL[reqTab].toLowerCase()} request awaits your approval`}
-                body="When a parts request cannot be covered in store, its PO lands here for your authorisation."
+                title="No line matches"
+                body="Nothing on the shelf matches this pile, search and sort. Clear the search to see the whole store."
               />
             ) : (
-              <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 xl:grid-cols-3">
-                {poRows.map((order) => {
-                  const po = `PO-${order.id.slice(0, 6).toUpperCase()}`;
-                  const busy = savingId === order.id;
-                  const open = isOpen(order);
-                  const unitPrice = Number(order.unitPrice ?? 0);
-                  return (
-                    <div
-                      key={order.id}
-                      className={cn(
-                        "flex flex-col gap-3 rounded-xl border border-[#E2E5E9] bg-white p-4 shadow-[0px_1px_3px_rgba(12,12,13,0.04)]",
-                        busy && "opacity-60",
-                      )}
-                    >
-                      <div>
-                        <p className="flex items-center gap-2 text-[14px] font-medium text-[#1B2432]">
-                          {String(order.date).slice(0, 10)} <span className="size-1.5 rounded-full bg-[#1B2432]" /> {po}
-                        </p>
-                        <p className="mt-1 text-[13px] text-[#5C6470]">
-                          Requested by: <span className="text-[#344256]">{order.vendor || "Inventory"}</span>
-                        </p>
-                      </div>
-                      <div className="rounded-[6px] border border-[#E2E5E9] bg-[#FCFCFD] px-3 py-2">
-                        <p className="text-[11px] font-semibold uppercase tracking-[0.5px] text-[#8E95A1]">Procurement note:</p>
-                        <p className="text-[13px] text-[#1B2432]">
-                          {order.truckReg ? `${order.partName} — ${order.truckReg}` : order.partName}
-                        </p>
-                      </div>
-                      <div className="overflow-hidden rounded-[6px] border border-[#E2E5E9]">
-                        <div className="grid grid-cols-[1fr_64px_90px] items-center bg-[#F7F8FA] px-3 py-1.5 text-[11px] font-semibold uppercase tracking-[0.5px] text-[#8E95A1]">
-                          <span>{DETAILS_LABEL[classOfPo(order, items)]}</span>
-                          <span>Quantity</span>
-                          <span className="text-right">Price</span>
-                        </div>
-                        <div className="grid grid-cols-[1fr_64px_90px] items-center border-t border-[#E2E5E9] px-3 py-2">
-                          <span className="min-w-0">
-                            <span className="block truncate text-[13.5px] font-medium text-[#1B2432]">{order.partName}</span>
-                            <span className="block text-[11.5px] text-[#8E95A1]">{order.truckReg || "\u2014"}</span>
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[880px] border-collapse text-left">
+                  <thead>
+                    <tr className="text-[11px] font-semibold uppercase tracking-[0.4px] text-[#8E95A1]">
+                      <th className="pb-2 pl-1">Part</th>
+                      <th className="pb-2">Pile</th>
+                      <th className="pb-2">Category</th>
+                      <th className="pb-2 text-right">Qty</th>
+                      <th
+                        className="pb-2 text-right"
+                        title="What the shelf is worth per unit — the blend a truck is charged"
+                      >
+                        Blended
+                      </th>
+                      <th
+                        className="pb-2 text-right"
+                        title="What the last delivery actually cost — what a new buy costs today"
+                      >
+                        Last buy
+                      </th>
+                      <th className="pb-2 text-right">Value</th>
+                      <th className="pb-2 pr-1 text-right">Status</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {shelfPageRows.map((i) => (
+                      <tr key={i.id} className="border-t border-[#EDEFF2] text-[13px] text-[#344256]">
+                        <td className="py-2.5 pl-1">
+                          <span className="font-semibold text-[#1B2432]">{i.sku}</span>
+                          <span className="ml-2 text-[12.5px] text-[#5C6470]">{i.name}</span>
+                        </td>
+                        <td className="py-2.5">
+                          <span className="rounded border border-[#D7DBE1] bg-[#F7F8FA] px-1.5 py-0.5 text-[10.5px] font-semibold uppercase tracking-[0.4px] text-[#627084]">
+                            {SHELF_LABEL[familyOfItem(i)]}
                           </span>
-                          <span className="grid h-7 place-items-center rounded border border-[#E2E5E9] bg-[#F1F2F4] text-[13px] font-semibold tabular-nums">
-                            {order.quantity.toLocaleString("en-NG")}
+                        </td>
+                        <td className="py-2.5 text-[#5C6470]">{i.category || "General"}</td>
+                        <td className="py-2.5 text-right tabular-nums">{i.stock.toLocaleString("en-NG")}</td>
+                        <td className="py-2.5 text-right tabular-nums">{formatNairaFull(blendedOf(i))}</td>
+                        <td className={cn("py-2.5 text-right tabular-nums", lastBuyTone(i))}>
+                          {lastBuyOf(i) > 0 ? formatNairaFull(lastBuyOf(i)) : "—"}
+                        </td>
+                        <td className="py-2.5 text-right font-medium tabular-nums text-[#1B2432]">
+                          {formatNairaFull(Number(i.stock) * Number(i.unitCost))}
+                        </td>
+                        <td className="py-2.5 pr-1 text-right">
+                          <span
+                            className={cn(
+                              "rounded px-1.5 py-0.5 text-[10.5px] font-semibold",
+                              i.status === "Out of Stock"
+                                ? "bg-[#FFE9E6] text-[#ED351D]"
+                                : i.status === "Low Stock"
+                                  ? "bg-[#FFF4E0] text-[#B26A00]"
+                                  : "bg-[#E8F6EC] text-[#127A45]",
+                            )}
+                          >
+                            {i.status}
                           </span>
-                          <span className="text-right text-[13px] font-semibold text-[#1B2432]">
-                            {unitPrice ? formatNairaFull(unitPrice) : "\u2014"}
-                          </span>
-                        </div>
-                      </div>
-                      <div className="mt-auto flex items-center gap-2">
-                        {open ? (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => printPo(order)}
-                              className="grid size-9 shrink-0 place-items-center rounded border border-[#E2E5E9] text-[#627084] hover:text-[#1B2432] disabled:opacity-60"
-                              disabled={busy}
-                              aria-label={`Print ${po}`}
-                            >
-                              <Printer className="size-4" strokeWidth={1.75} />
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => void decidePo(order, false)}
-                              className="h-9 flex-1 rounded border border-[#ED351D] bg-white text-[13px] font-medium text-[#ED351D] hover:bg-[#FFE9E6] disabled:opacity-60"
-                            >
-                              Reject Request
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              onClick={() => void decidePo(order, true)}
-                              className="h-9 flex-[2] rounded bg-[#2ECC71] text-[13px] font-medium text-white hover:bg-[#28b564] disabled:opacity-60"
-                            >
-                              Authorize Approval
-                            </button>
-                          </>
-                        ) : (
-                          <>
-                            <button
-                              type="button"
-                              onClick={() => printPo(order)}
-                              className="grid size-9 shrink-0 place-items-center rounded border border-[#E2E5E9] text-[#627084] hover:text-[#1B2432]"
-                              aria-label={`Print ${po}`}
-                            >
-                              <Printer className="size-4" strokeWidth={1.75} />
-                            </button>
-                            <button
-                              type="button"
-                              disabled
-                              className="h-9 flex-1 rounded bg-[#F1F2F4] text-[13px] font-medium text-[#8E95A1]"
-                            >
-                              Authorize Approval
-                            </button>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
             )}
 
-            <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-[#E2E5E9] pt-4">
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-3 border-t border-[#E2E5E9] pt-4">
               <span className="text-[13px] text-[#5C6470]">
-                {pendingOrders.length === 0 ? 0 : poCurrent * REQ_PAGE_SIZE + 1} -{" "}
-                {Math.min(pendingOrders.length, poCurrent * REQ_PAGE_SIZE + poRows.length)} of {pendingOrders.length}
+                {shelfRows.length === 0 ? 0 : shelfCurrent * SHELF_PAGE_SIZE + 1} -{" "}
+                {Math.min(shelfRows.length, shelfCurrent * SHELF_PAGE_SIZE + shelfPageRows.length)} of{" "}
+                {shelfRows.length.toLocaleString("en-NG")}
               </span>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
-                  disabled={poCurrent === 0}
-                  onClick={() => setPoPage((p) => Math.max(0, p - 1))}
+                  disabled={shelfCurrent === 0}
+                  onClick={() => setShelfPage((p) => Math.max(0, p - 1))}
                   className="grid size-8 place-items-center rounded border border-[#627084] disabled:opacity-40"
                   aria-label="Previous page"
                 >
                   <ChevronLeft className="size-[18px] text-[#627084]" />
                 </button>
+                <span className="text-[12.5px] text-[#5C6470]">
+                  {shelfCurrent + 1} / {shelfPageCount}
+                </span>
                 <button
                   type="button"
-                  disabled={poCurrent >= poPageCount - 1}
-                  onClick={() => setPoPage((p) => Math.min(poPageCount - 1, p + 1))}
+                  disabled={shelfCurrent >= shelfPageCount - 1}
+                  onClick={() => setShelfPage((p) => Math.min(shelfPageCount - 1, p + 1))}
                   className="grid size-8 place-items-center rounded border border-[#627084] disabled:opacity-40"
                   aria-label="Next page"
                 >
@@ -671,13 +882,124 @@ function PartInventoryPage() {
                 </button>
                 <ExportMenu
                   label="Export CSV"
-                  rows={pendingOrders.length}
-                  title="Requests Listing"
-                  fileNameBase="store_requests_listing"
-                  csv={poesCsv}
+                  rows={shelfRows.length}
+                  title="All Store Items"
+                  fileNameBase="store_items"
+                  csv={shelfCsv}
                 />
               </div>
             </div>
+          </div>
+
+          {/* ---------- WHAT LEFT THE SHELF, OVER THE PERIOD HE CHOOSES ---------- */}
+          <div className="w-full rounded-xl border border-[#E2E5E9] bg-white p-5 shadow-[0px_4px_16px_rgba(12,12,13,0.05)]">
+            <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E5E9] pb-4">
+              <div className="flex flex-col gap-1">
+                <h3 className="text-[20px] font-semibold leading-7 tracking-[0.4px] text-[#1B2432]">Items Released</h3>
+                <p className="text-[12.5px] text-[#5C6470]">
+                  {periodLabel()} · {releases.length} line{releases.length === 1 ? "" : "s"} ·{" "}
+                  {releaseUnits.toLocaleString("en-NG")} unit{releaseUnits === 1 ? "" : "s"} ·{" "}
+                  {formatNairaFull(releaseValue)}
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <div className="flex h-10 items-center rounded border border-[#E2E5E9] bg-[#F7F8FA] px-1">
+                  {([
+                    ["week", "Weekly"],
+                    ["month", "Monthly"],
+                    ["custom", "Custom"],
+                  ] as const).map(([key, label]) => (
+                    <button
+                      key={key}
+                      type="button"
+                      onClick={() => setReleaseRange(key)}
+                      className={cn(
+                        "h-8 rounded px-3 text-[13px] font-medium",
+                        releaseRange === key ? "bg-white text-[#1B2432] shadow-sm" : "text-[#8E95A1] hover:text-[#344256]",
+                      )}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                {releaseRange === "custom" ? (
+                  <>
+                    <input
+                      type="date"
+                      value={releaseFrom}
+                      onChange={(e) => setReleaseFrom(e.target.value)}
+                      aria-label="Released from"
+                      className="h-10 rounded border border-[#E2E5E9] px-2 text-[13px] text-[#1B2432] outline-none"
+                    />
+                    <input
+                      type="date"
+                      value={releaseTo}
+                      onChange={(e) => setReleaseTo(e.target.value)}
+                      aria-label="Released to"
+                      className="h-10 rounded border border-[#E2E5E9] px-2 text-[13px] text-[#1B2432] outline-none"
+                    />
+                  </>
+                ) : null}
+                <button
+                  type="button"
+                  onClick={printReleases}
+                  className="grid size-10 place-items-center rounded border border-[#E2E5E9] text-[#627084] hover:text-[#1B2432]"
+                  aria-label="Print the release report"
+                >
+                  <Printer className="size-4" strokeWidth={1.75} />
+                </button>
+                <ExportMenu
+                  label="Generate report"
+                  rows={releases.length}
+                  title="Items Released"
+                  fileNameBase="items_released"
+                  csv={releasesCsv}
+                />
+              </div>
+            </div>
+
+            {releases.length === 0 ? (
+              <FigmaEmptyState
+                title="Nothing left the shelf in this period"
+                body="A release is written the moment the store hands a part over. Pick another week, month or date range."
+              />
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full min-w-[820px] border-collapse text-left">
+                  <thead>
+                    <tr className="text-[11px] font-semibold uppercase tracking-[0.4px] text-[#8E95A1]">
+                      <th className="pb-2 pl-1">Date</th>
+                      <th className="pb-2">Part</th>
+                      <th className="pb-2 text-right">Qty</th>
+                      <th className="pb-2">Truck</th>
+                      <th className="pb-2">Released by</th>
+                      <th className="pb-2 pr-1">Reference</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {releases.slice(0, 200).map((m) => (
+                      <tr key={m.id} className="border-t border-[#EDEFF2] text-[13px] text-[#344256]">
+                        <td className="py-2 pl-1 whitespace-nowrap">{String(m.actedAt).slice(0, 10)}</td>
+                        <td className="py-2">
+                          <span className="font-semibold text-[#1B2432]">{m.sku}</span>
+                          <span className="ml-2 text-[12.5px] text-[#5C6470]">{m.itemName}</span>
+                        </td>
+                        <td className="py-2 text-right tabular-nums">{Math.abs(Number(m.quantity) || 0)}</td>
+                        <td className="py-2">{m.truckReg || "Store floor"}</td>
+                        <td className="py-2">{m.actedBy}</td>
+                        <td className="py-2 pr-1 text-[#8E95A1]">{m.reference}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+                {releases.length > 200 ? (
+                  <p className="mt-3 text-[12px] text-[#8E95A1]">
+                    Showing the newest 200 of {releases.length.toLocaleString("en-NG")} lines — the report file carries
+                    all of them.
+                  </p>
+                ) : null}
+              </div>
+            )}
           </div>
         </>
       ) : (
@@ -786,8 +1108,24 @@ function PartInventoryPage() {
                         </span>
                       </span>
                       <span className="flex flex-col items-end gap-1">
-                        <span className="text-[11px] font-semibold uppercase tracking-[0.4px] text-[#5C6470]">Unit Cost</span>
-                        <span className="text-[13.5px] font-semibold text-[#1B2432]">{formatNairaFull(item.unitCost)}</span>
+                        <span className="flex items-start gap-3">
+                          <span className="flex flex-col items-end">
+                            <span className="text-[11px] font-semibold uppercase tracking-[0.4px] text-[#5C6470]">
+                              Blended
+                            </span>
+                            <span className="text-[13.5px] font-semibold text-[#1B2432]">
+                              {formatNairaFull(blendedOf(item))}
+                            </span>
+                          </span>
+                          <span className="flex flex-col items-end">
+                            <span className="text-[11px] font-semibold uppercase tracking-[0.4px] text-[#5C6470]">
+                              Last buy
+                            </span>
+                            <span className={cn("text-[13.5px] font-semibold", lastBuyTone(item))}>
+                              {lastBuyOf(item) > 0 ? formatNairaFull(lastBuyOf(item)) : "—"}
+                            </span>
+                          </span>
+                        </span>
                         {band ? (
                           <span
                             className={cn(

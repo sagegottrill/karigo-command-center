@@ -214,7 +214,7 @@ function LoginPage() {
             </div>
             <div className="mx-[24px] h-px bg-[#e2e5e9]" />
             <p className="px-[24px] text-center text-[11.41px] font-[400] uppercase tracking-[0.4px] text-[#5c6470]">
-              POWERED BY FLEETOPSX
+              POWERED BY FORAH TECHNOLOGY
             </p>
           </div>
         </div>
@@ -240,7 +240,7 @@ function LoginPage() {
           </div>
         </div>
         <p className="text-[11.41px] font-[400] leading-normal text-white/70 uppercase tracking-[0.4px]">
-          {(tenantName || "PETROLINE").toUpperCase()} FLEET OPERATION PORTAL | POWERED BY FLEETOPSX
+          {(tenantName || "PETROLINE").toUpperCase()} FLEET OPERATION PORTAL | POWERED BY FORAH TECHNOLOGY
         </p>
       </div>
 
@@ -398,7 +398,7 @@ function LoginPage() {
 
           <div className="mx-[24px] h-px bg-[#e2e5e9]" />
           <p className="px-[24px] text-center text-[11.41px] font-[400] uppercase tracking-[0.4px] text-[#5c6470]">
-            POWERED BY FLEETOPSX
+            POWERED BY FORAH TECHNOLOGY
           </p>
         </div>
       </div>

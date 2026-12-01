@@ -83,6 +83,7 @@ model Trip {
   tailNumber       String?
   approvedAt        DateTime?
   assignedAt        DateTime?
+  tmRequestedAt     DateTime?
   /// What the Transport Manager estimates the dispatch date to be (YYYY-MM-DD).
   estimatedDate     String?
   /// How many days the Transport Manager expects the trip to take on the road.
@@ -131,6 +132,15 @@ model WorkOrder {
   /// The workshop's projected return-to-service date for this truck.
   estimatedReadyAt DateTime?
   completedAt DateTime?
+  /// Odometer at the time of the repair - the log reads the mileage off it.
+  odometer    Int?
+  /// What the mechanic found, and what he did about it.
+  diagnosis   String?
+  actionTaken String?
+  /// Final QA sign-off: who passed the repair, and when.
+  qaSignedOff Boolean   @default(false)
+  qaBy        String?
+  qaAt        DateTime?
 }
 
 model GateEntry {
@@ -176,8 +186,7 @@ model Truck {
   category     String?
   destination  String?
   status       String   @default("Active")
-  /// Why this truck is off the road, in the Head of Engineering's own words,
-  /// and the date he commits it back to the Transport Manager.
+  /// Why this asset is off the road and the date Engineering expects it back.
   holdReason      String?
   expectedReadyAt DateTime?
   createdAt    DateTime @default(now())
@@ -190,7 +199,7 @@ model Tail {
   type      String?
   destination String?
   status    String   @default("Available")
-  /// Why this tail is off the road and when Engineering expects it back.
+  /// Why this asset is off the road and the date Engineering expects it back.
   holdReason      String?
   expectedReadyAt DateTime?
   createdAt DateTime @default(now())
@@ -204,7 +213,23 @@ model InventoryItem {
   category     String
   stock        Int      @default(0)
   reorderLevel Int      @default(5)
+  /// The shelf line's cost. Kept EQUAL to currentWac by shelfCost() in index.ts —
+  /// the only function allowed to write either column — so
+  /// every board, valuation and ledger row in the app reads this column — so a
+  /// screen can never show one price while the trucks are charged another.
   unitCost     Float    @default(0)
+  /// CURRENT WAC (18 Nov 2026): the weighted average of everything ever paid
+  /// for this line — (stock × wac + added × price) / (stock + added). It values
+  /// the storehouse and it is what a mechanic's requisition charges the truck.
+  currentWac   Float    @default(0)
+  /// LAST PURCHASE PRICE (18 Nov 2026): what the most recent delivery actually
+  /// cost. A future PO pre-fills from THIS, so the Transport Manager budgets at
+  /// today's market price instead of an older blended average.
+  lastPurchasePrice Float @default(0)
+  /// WHICH INDIRECT BUCKET THIS LINE'S MONEY BELONGS TO (18 Nov 2026) —
+  /// Spare Parts | Tyres | Lubricant | Battery | Rim. Decided when the line is
+  /// saved, not guessed from its name on every report.
+  costCategory String @default("")
   /// The vendor this line is normally bought from. A reorder is addressed
   /// to it until the store records a purchase against a different one.
   /// Which vehicles this part fits — the catalog's compatibility column.
@@ -238,6 +263,13 @@ model InventoryRequisition {
   signature    String?
   releasedQty  Int?
   releasedValue Float?
+  /// WHAT CAME BACK UNUSED. The workshop hands a part back, the store takes it
+  /// in: the shelf grows at the cost it left at and the truck is credited the
+  /// same value, so an unused part ends up costing nobody anything.
+  returnedQty   Int      @default(0)
+  returnedValue Float    @default(0)
+  returnedBy    String?
+  returnedAt    DateTime?
   decisionNote String?
   /// Multi-line engineering requests: lines of one request share a requestGroup
   /// (EG-XXXXXX); description/targetType live on every line so a line alone is
@@ -247,8 +279,19 @@ model InventoryRequisition {
   description String?
   /// Truck Head | Truck Tail | Workshop — what the request is for.
   targetType String?
+  /// RECEIVED BY — the workshop person the store is raising this request
+  /// for. Not the store's own name and not the engineering receipt
+  /// (receivedBy/receivedAt below): this is who the paper says the parts are for.
+  recipient String?
   /// The Head of Engineering's stamp when the request passes HOE review.
   reviewedBy String?
+  /// THE TRANSPORT MANAGER'S AUTHORIZATION of the spend (25 Nov 2026) — the
+  /// step between Engineering's review and the store's handover. Kept apart
+  /// from reviewedBy/reviewedAt so the request history can print his name and
+  /// time beside the Head of Engineering's, instead of one stamp standing for
+  /// two different decisions.
+  tmApprovedBy String?
+  tmApprovedAt DateTime?
   /// The ENGINEERING desk's receipt of the physical part after the store
   /// released it. Released is the store's word; Received is the workshop's —
   /// the truck cannot be declared ready while a part is still in transit.
@@ -290,6 +333,15 @@ model ProcurementRequest {
   receivedBy       String?
   receivedQty      Int?
   receivedUnitCost Float?
+  /// PO-APPROVAL-GATE: the unit cost the TM approved (frozen at submission) —
+  /// what the actual receivedUnitCost is measured against (cost variance).
+  quotedUnitCost Float?
+  submittedAt    DateTime?
+  submittedBy    String?
+  approvedAt     DateTime?
+  approvedBy     String?
+  /// The TM's note: why a PO was queried back, or a remark on approval.
+  decisionNote   String?
   createdAt  DateTime @default(now())
   updatedAt  DateTime @updatedAt
 }
@@ -370,6 +422,10 @@ model Notification {
   /// only when one of these is their own role — the Transport Manager's queue
   /// is his decisions, not Fleet Ops' assignments.
   actionRoles       String[] @default([])
+  /// WHO SAID IT. An executive broadcast is a person speaking to the whole
+  /// company, so the sender's own name is stored with the announcement instead
+  /// of being inferred later from the audit log.
+  senderName        String?
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
   /// When this was pushed to phones (server-patch-push-notifications).
@@ -384,8 +440,7 @@ model Conversation {
   unread       Int      @default(0)
   lastAt       String   @default("now")
   tripId       String?
-  /// The asset a MAINTENANCE thread belongs to (`head:<truckId>` / `tail:<tailId>`).
-  /// Null on every other kind of thread. One truck, one thread.
+  /// The asset a MAINTENANCE thread belongs to (head:<id> / tail:<id>). Null elsewhere.
   assetKey     String?  @unique
   participants Json
   /// Concrete staff users who belong to a DM/group thread (user IDs).
@@ -432,6 +487,10 @@ model TrackingCheckpoint {
   location  String
   leg       String
   at        DateTime @default(now())
+  /// WHO logged this movement (25 Nov 2026). Loading can be confirmed by the
+  /// Tracking desk or by the partner's loader, and the app has to show the
+  /// name — with the date and time — of the person who confirmed it.
+  loggedBy  String?
 }
 
 // fuel-prices-patch
@@ -444,6 +503,31 @@ model FuelPrice {
   updatedAt     DateTime @updatedAt
 }
 
+/// EVERY PRICE THE TANK HAS WORN (20 Nov 2026).
+///
+/// The price list above only ever held the CURRENT number, so "what was diesel
+/// on the 3rd, and who moved it?" had no answer anywhere in the system. Each
+/// change is its own row: a price-list edit by the Transport Manager, and the
+/// blend a delivery moves when it lands. The Fuel Pricing screen reads this as
+/// the price-change history and nothing ever rewrites it afterwards.
+model FuelPriceHistory {
+  id            String   @id @default(uuid())
+  fuelType      String // "Diesel" | "Gas"
+  /// The price after the change, ₦ per litre.
+  pricePerLitre Float
+  /// The price before it — 0 when this is the first price ever set.
+  previousPrice Float    @default(0)
+  changedBy     String
+  /// 'price-list' (the Transport Manager set it) | 'delivery' (a tanker moved the blend).
+  source        String   @default("price-list")
+  /// DSL-00023 when a delivery caused it.
+  reference     String?
+  createdAt     DateTime @default(now())
+
+  @@index([fuelType, createdAt])
+}
+
+
 /// How much diesel / gas is in the tank right now (one row per fuel type).
 model LubricantStock {
   id        String   @id @default(uuid())
@@ -451,11 +535,43 @@ model LubricantStock {
   quantity  Float    @default(0)
   /// Below this the department is warned (the "Min:" caption on the tank card).
   minLevel  Float    @default(0)
+  /// THE TANK'S BLENDED PRICE PER LITRE (weighted average cost, 18 Nov 2026).
+  /// Diesel is bought at a different price each time and mixes with what the
+  /// tank still holds, so the price of a litre is the volume-weighted average
+  /// of every priced delivery: (volume × wac + added × price) / (volume + added).
+  /// Dispensing snapshots this onto the draw; it never reads it back.
+  wac       Float    @default(0)
+  /// THE TANK'S PHYSICAL SIZE (18 Nov 2026). A delivery that would push the
+  /// quantity past this is refused, because the difference leaves the company
+  /// as a spill. 0 means "not set": no delivery is refused by a number that was
+  /// never entered.
+  capacity  Float    @default(0)
+  /// WHERE THE BLEND CAME FROM (18 Nov 2026): 'seed' when it was backfilled
+  /// from the standing price — an estimate — and 'delivery' once a real priced
+  /// delivery has been blended in. The tank card says "estimated" until then.
+  wacSource String   @default("seed")
   updatedAt DateTime @updatedAt
   createdAt DateTime @default(now())
 }
 
 /// A purchase of diesel / gas into the tank (the Restock Records table).
+model LubricantDip {
+  id            String   @id @default(uuid())
+  fuelType      String
+  /// The tank's book figure when the stick was read.
+  bookQuantity  Float
+  /// What the stick actually showed.
+  dipQuantity   Float
+  /// dip − book: negative is missing, positive is over.
+  variance      Float
+  /// The blend the difference is valued at.
+  unitWac       Float    @default(0)
+  varianceValue Float    @default(0)
+  measuredBy    String
+  note          String?
+  createdAt     DateTime @default(now())
+}
+
 model LubricantRestock {
   id        String   @id @default(uuid())
   reference String   @unique // DSL-00023 | GAS-00023
@@ -464,6 +580,12 @@ model LubricantRestock {
   loggedBy  String
   /// What the delivery actually cost per litre, when the buyer knows it.
   unitCost Float?
+  /// The audit trail of one blend: what the tank held and what it was worth per
+  /// litre BEFORE this delivery, and the blended price it left behind. The
+  /// Transport Manager reconciles the tank from these five numbers.
+  previousQuantity Float @default(0)
+  previousWac      Float @default(0)
+  newWac           Float @default(0)
   createdAt DateTime @default(now())
 }
 
@@ -481,10 +603,14 @@ model LubricantDisbursal {
   /// Drop-off the load is going to, copied at dispense time for the history row.
   destination String?
   createdAt   DateTime @default(now())
-  /// Lubricant review, owned by the Transport Manager: Pending | Approved | Declined.
+  /// Lubricant review: Pending | Approved | Declined.
   /// These four were added to the live table by a patch script and were missing
   /// here, so `prisma db push` saw them as removals and would have DROPPED them.
-  status      String   @default("Pending")
+  ///
+  /// DEFAULT IS APPROVED (17 Nov 2026): the endorsement screen is retired, so a
+  /// new pour must not land in a queue nothing can clear. Pending survives as a
+  /// word a row can be moved back to by hand.
+  status      String   @default("Approved")
   reviewedBy  String?
   reviewedAt  DateTime?
   reviewNote  String?
@@ -521,10 +647,19 @@ model FuelRequest {
   purpose          String?
   buyerPhone       String?
   plateNumber      String?
+  /// The truck HEAD this draw is for (Truck.id) and the dispatch it was
+  /// burned on — a driver asking for extra diesel at the yard is tied to
+  /// the load he is on, so the litres land on that dispatch's cost sheet.
+  headId           String?
+  tripId           String?
   /// Requested → Authorized → Dispensed · or Declined. One tank draw per row.
   status           String   @default("Requested")
   /// Price per litre SNAPSHOT at dispense time (the Transport Manager's price).
   unitPrice        Float    @default(0)
+  /// THE COST PER LITRE AT THAT MOMENT (18 Nov 2026). A draw for an outside
+  /// company is billed at the standing price and costs the tank's blend; this is
+  /// the cost side, so amount − quantity × unitCost is what the sale earned.
+  unitCost         Float    @default(0)
   amount           Float    @default(0)
   /// Unpaid | Paid | Credit
   paymentStatus    String   @default("Unpaid")
@@ -542,6 +677,10 @@ model FuelRequest {
   /// The Head of Engineering's stamp: Requested → HOE Approved → Authorized.
   reviewedBy       String?
   reviewedAt       DateTime?
+  /// The Transport Manager's sighting: once he has seen the draw, a
+  /// partner may no longer correct it.
+  seenBy           String?
+  seenAt           DateTime?
   createdAt        DateTime @default(now())
   updatedAt        DateTime @updatedAt
 
@@ -571,6 +710,9 @@ model InventoryMovement {
   note      String?
   actedBy   String?
   actedAt   DateTime @default(now())
+  /// The indirect bucket this movement's money belongs to, copied at write time
+  /// so the wall and the ledger cannot classify the same part differently.
+  costCategory String @default("")
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 }

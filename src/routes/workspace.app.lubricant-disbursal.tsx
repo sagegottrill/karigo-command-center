@@ -12,6 +12,7 @@ import type { FuelRequest } from "@/lib/fleetopsx/types";
 import { fuelBadge, tmAuthorizableFuel } from "@/lib/fleetopsx/request-status";
 import { useAutoRefresh } from "@/lib/fleetopsx/use-auto-refresh";
 import { PAGE_SIZE } from "@/lib/fleetopsx/pagination";
+import { matchesFields } from "@/lib/fleetopsx/search-match";
 import {
   approvalGate,
   csvStamp,
@@ -80,6 +81,18 @@ const REQUEST_GRID =
 
 type FuelFilter = "All" | "Diesel" | "Gas";
 const FUEL_FILTERS: readonly FuelFilter[] = ["All", "Diesel", "Gas"];
+
+/**
+ * WHOSE DISPATCH PAYS FOR THESE LITRES.
+ *
+ * The API stamps every draw with the truck head it names (`truckLabel` = cap +
+ * plate, `capNumber` = the cap alone). The desk needs it on the row: an internal
+ * draw poured against a truck on a load becomes a line on that dispatch's cost
+ * sheet, so who is paying is part of reading the draw, not a lookup afterwards.
+ */
+function truckHeadOf(r: FuelRequest): string | null {
+  return r.truckLabel || r.capNumber || r.plateNumber || null;
+}
 
 /** "03 Oct, 14:32" — when the draw was raised, so the oldest ask reads first. */
 function deskStamp(iso: string) {
@@ -164,22 +177,22 @@ function LogDisbursalPage() {
       if (!inWindow(r.approvedAt ?? r.createdAt, range)) return false;
       if (!q) return true;
       const v = resolveVehicle(r);
-      return [
-        lubricantDispatchId(r),
-        r.reference,
-        v.capNumber,
-        v.plate,
-        v.driverName,
-        v.driverPhone,
-        r.truckReg,
-        r.customer,
-        r.dropoff,
-        r.status,
-        r.request?.fuelType,
-      ].some((value) =>
-        String(value ?? "")
-          .toLowerCase()
-          .includes(q),
+      // A truck code is matched as a code: P092 finds P092's draws only.
+      return matchesFields(
+        [
+          lubricantDispatchId(r),
+          r.reference,
+          v.capNumber,
+          v.plate,
+          v.driverName,
+          v.driverPhone,
+          r.truckReg,
+          r.customer,
+          r.dropoff,
+          r.status,
+          r.request?.fuelType,
+        ],
+        query,
       );
     });
   }, [requests, query, fuelFilter, range]);
@@ -228,12 +241,30 @@ function LogDisbursalPage() {
    * today — one ledger from ask to litres-out, so the attendant can always
    * find where a draw stands. */
   const deskRows = useMemo(
-    () => [...(desk?.waiting ?? []), ...(desk?.cleared ?? []), ...(desk?.today ?? [])],
+    () => [
+      ...(desk?.waiting ?? []),
+      ...(desk?.awaitingTm ?? []),
+      ...(desk?.cleared ?? []),
+      ...(desk?.today ?? []),
+    ],
     [desk],
   );
-  const deskWaiting = desk?.waiting.length ?? 0;
+  /** Waiting on the TM's word: the desk's own queue plus what Engineering has
+   *  already cleared — both carry an Authorize button on this screen. */
+  const deskWaiting = (desk?.waiting.length ?? 0) + (desk?.awaitingTm.length ?? 0);
   const deskCleared = desk?.cleared.length ?? 0;
   const deskPouredToday = desk?.today.length ?? 0;
+  /**
+   * A STORE DRAW IS NOT THE DESK'S WORK YET (owner word, 17 Nov 2026).
+   *
+   * Internal draws go to the Head of Engineering before anyone at the pump may
+   * touch them, and the API sends them in their own list (`withEngineering`) so
+   * they are never counted in `waiting`. Leaving that list unread hid the draw
+   * from this screen altogether — a desk looking for the store's diesel found
+   * nothing at all. It is shown here as its own group, named for where it is,
+   * with no action but reading until Engineering clears it.
+   */
+  const deskWithEngineering = desk?.withEngineering ?? [];
 
   /** The pump — the one action that moves the tank. Authorized rows pour as
    * cleared; a Requested row (cleared at the nozzle) is authorized on the way
@@ -326,6 +357,9 @@ function LogDisbursalPage() {
                 : deskPouredToday > 0
                   ? `${formatQuantity(deskPouredToday)} poured today — the pump is quiet`
                   : "tank draws from the Transport Manager, the gate and the mechanic"}
+            {deskWithEngineering.length > 0
+              ? ` · ${formatQuantity(deskWithEngineering.length)} still with the Head of Engineering`
+              : ""}
           </p>
         </div>
 
@@ -342,7 +376,10 @@ function LogDisbursalPage() {
               // non-engineering) rows are authorisable here. A Requested
               // engineering draw waits on the Head of Engineering, not the pump.
               const waiting = tmAuthorizableFuel(r);
-              const badge = r.targetType ? fuelBadge(r).label : r.status;
+              // A partner's draw carries no targetType and is not Engineering's:
+              // name the stage it is actually waiting on.
+              const badge =
+                r.awaitingEngineering || r.raisedByPartner ? fuelBadge(r).label : r.status;
               return (
                 <div
                   key={r.id}
@@ -353,6 +390,17 @@ function LogDisbursalPage() {
                   </span>
                   <span className="shrink-0 text-[14px] font-medium tracking-[0.4px] text-[#141A1F]">
                     {r.fuelType} · {formatQuantity(r.quantity)} {r.unit}
+                  </span>
+                  <span
+                    className={cn(
+                      "shrink-0 rounded px-2 py-1 text-[12px] tracking-[0.4px]",
+                      truckHeadOf(r)
+                        ? "bg-[#F1F2F4] font-medium text-[#344256]"
+                        : "bg-transparent text-[#8A93A0]",
+                    )}
+                    title="Truck head this draw is tied to — its dispatch pays for the litres"
+                  >
+                    {truckHeadOf(r) ?? "No truck head"}
                   </span>
                   <span className="min-w-[150px] shrink-0 text-[13.5px] tracking-[0.4px] text-[#5C6470]">
                     {r.requestedBy}
@@ -411,9 +459,11 @@ function LogDisbursalPage() {
                     >
                       Dispense
                     </button>
-                  ) : r.status === "Requested" && r.targetType ? (
+                  ) : r.status === "Requested" ? (
+                    // A partner's draw is never Engineering's, whatever the row
+                    // was saved with: it waits on the Transport Manager.
                     <span className="shrink-0 text-[12.5px] tracking-[0.4px] text-[#8A5A00]">
-                      Awaiting HOE review
+                      {r.awaitingEngineering ? "Awaiting HOE review" : "Awaiting your authorisation"}
                     </span>
                   ) : (
                     <span className="shrink-0 text-[12.5px] tracking-[0.4px] text-[#137A3D]">
@@ -423,6 +473,71 @@ function LogDisbursalPage() {
                 </div>
               );
             })}
+          </div>
+        )}
+        {/*
+         * A SEPARATE GROUP, NOT THE DESK'S QUEUE.
+         *
+         * These are the internal draws (the store's diesel, the workshop's gas)
+         * that belong to the Head of Engineering until he validates them. They
+         * carry no button and no count against the desk's own work: the block is
+         * here so a store draw is never invisible while it waits, and never
+         * reads as litres the attendant may pour.
+         */}
+        {deskWithEngineering.length > 0 && (
+          <div className="mt-3 rounded-lg border border-dashed border-[#D3D7DE] bg-[#FBFCFD] p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-dashed border-[#D3D7DE] pb-2">
+              <div className="flex items-center gap-2">
+                <span className="text-[13.5px] font-semibold tracking-[0.4px] text-[#1B2432]">
+                  Still with the Head of Engineering
+                </span>
+                <span className="grid h-5 min-w-5 place-items-center rounded-[10px] bg-[#FFF3D6] px-1.5 text-[11.5px] font-medium text-[#8A5A00]">
+                  {formatQuantity(deskWithEngineering.length)}
+                </span>
+              </div>
+              <p className="text-[12px] tracking-[0.4px] text-[#8A93A0]">
+                Engineering validates these first — not the desk's work, nothing to pour yet.
+              </p>
+            </div>
+            <div className="flex flex-col">
+              {deskWithEngineering.map((r) => (
+                <div
+                  key={r.id}
+                  className="flex flex-wrap items-center gap-x-4 gap-y-1.5 border-b border-dashed border-[#E9ECF0] py-2 last:border-b-0"
+                >
+                  <span className="w-[86px] shrink-0 text-[13.5px] font-medium tabular-nums tracking-[0.4px] text-[#5C6470]">
+                    {r.reference}
+                  </span>
+                  <span className="shrink-0 text-[13.5px] font-medium tracking-[0.4px] text-[#344256]">
+                    {r.fuelType} · {formatQuantity(r.quantity)} {r.unit}
+                  </span>
+                  <span
+                    className={cn(
+                      "shrink-0 rounded px-2 py-1 text-[12px] tracking-[0.4px]",
+                      truckHeadOf(r)
+                        ? "bg-white font-medium text-[#344256]"
+                        : "bg-transparent text-[#8A93A0]",
+                    )}
+                    title="Truck head this draw is tied to"
+                  >
+                    {truckHeadOf(r) ?? "No truck head"}
+                  </span>
+                  <span className="min-w-[150px] shrink-0 text-[13px] tracking-[0.4px] text-[#5C6470]">
+                    {r.requestedBy}
+                    {r.requestedFor ? ` · for ${r.requestedFor}` : ""}
+                  </span>
+                  <span className="min-w-0 flex-1 truncate text-[13px] tracking-[0.4px] text-[#8A93A0]">
+                    {r.purpose || "Internal draw on the tank"}
+                  </span>
+                  <span className="shrink-0 text-[12px] tabular-nums tracking-[0.4px] text-[#8A93A0]">
+                    {deskStamp(r.createdAt)}
+                  </span>
+                  <span className="shrink-0 rounded bg-[#FFF3D6] px-2 py-1 text-[12px] font-medium text-[#8A5A00]">
+                    Awaiting HOE validation
+                  </span>
+                </div>
+              ))}
+            </div>
           </div>
         )}
       </section>

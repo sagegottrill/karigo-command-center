@@ -210,8 +210,11 @@ export function TmVouchers() {
       </div>
 
       {/* The day's commitments, by the six things a dispatch can be paid. */}
+      {/* The headline is TODAY's commitments while the footer below totals every
+          voucher — labelled, because the two used to read as one figure. */}
       <DirectCostBanner
-        subtitle="Aggregate across all trucks: Trip Allowance, Return Waybill, motor boy, transit tickets, extra allowance and bonus."
+        subtitle={`Dispatches raised today. Aggregate across all trucks: Trip Allowance, Return Waybill, motor boy, transit tickets, extra allowance and bonus.`}
+        totalLabel="Total Direct Commitments (today)"
         sheets={todaySheets}
       />
 

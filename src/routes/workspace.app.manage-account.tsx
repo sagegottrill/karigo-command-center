@@ -1,3 +1,4 @@
+import { REQUEST_AUTHORIZE_ROLES } from "@/lib/fleetopsx/engineering-helpers";
 import { createFileRoute, redirect, useNavigate, Link } from "@tanstack/react-router";
 import { PAGE_SIZE } from "@/lib/fleetopsx/pagination";
 import {
@@ -28,7 +29,7 @@ export const Route = createFileRoute("/workspace/app/manage-account")({
   // on every row action.
   beforeLoad: () => {
     if (typeof window === "undefined") return;
-    const allowed = ["Transport Manager", "Platform Admin"];
+    const allowed = REQUEST_AUTHORIZE_ROLES;
     if (!authService.getRoles().some((r: any) => allowed.includes(r))) {
       throw redirect({ to: "/workspace/app/unauthorized" });
     }

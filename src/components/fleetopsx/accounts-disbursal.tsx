@@ -31,6 +31,7 @@ import {
   DISBURSEMENT_STATUSES,
   PENDING_DISBURSAL,
   PAYMENT_METHODS,
+  accountsPayable,
   costTotalExcludingLubricant as costTotal,
   disbursalState,
   driverOf,
@@ -115,16 +116,7 @@ export function AccountsDisbursal() {
    * manager has not approved is not yet the company's debt — it must never
    * reach this board or its totals (client, 29 Sept).
    */
-  const payable = useMemo(
-    () =>
-      trips.filter(
-        (trip) =>
-          statusIsReleased(trip.status) &&
-          trip.directCosts &&
-          costTotal(sheetOf(trip)) > 0,
-      ),
-    [trips],
-  );
+  const payable = useMemo(() => trips.filter(accountsPayable), [trips]);
 
   /** The ledger's own time frame — presets or a custom 1 – 15 Sept pair. */
   const [periodFilter, setPeriodFilter] = useState<string>("All time");
@@ -224,7 +216,20 @@ export function AccountsDisbursal() {
 
       {/* Accounts must not see the diesel cost: no Diesel & Gas card here,
           and every total below works from the fuel-excluded sum. */}
-      <DirectCostBanner subtitle={COST_SUBTITLE_ACCOUNTS} sheets={payable.map(sheetOf)} hideLubricant />
+      {/*
+        * ONE POPULATION, SAID OUT LOUD (18 Nov 2026).
+        *
+        * The headline used to total every cleared sheet while the ledger
+        * underneath it totalled only the rows the tab, search and period left
+        * on screen — two figures for one page, and neither named its scope. The
+        * banner now totals exactly the rows below it and prints how many.
+        */}
+      <DirectCostBanner
+        subtitle={`${COST_SUBTITLE_ACCOUNTS} ${rows.length} dispatches on this ledger${periodFilter === "All time" ? " (all time)" : ` (${periodFilter})`}.`}
+        totalLabel="Total committed on this ledger"
+        sheets={rows.map(sheetOf)}
+        hideLubricant
+      />
 
       <div className="flex flex-col gap-4 rounded-[10px] border border-[#E2E5E9] bg-white p-5 shadow-[0px_4px_16px_rgba(12,12,13,0.05)]">
         <div className="flex flex-wrap items-center justify-between gap-3">

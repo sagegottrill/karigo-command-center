@@ -25,7 +25,12 @@ export type TripBucket =
   | "scheduled" // Scheduled — on the dispatch board, not yet moving
   | "inTransit" // Loaded / En Route / Offloading / Returning / Delayed
   | "completed" // Completed
-  | "declined"; // Stopped — rejected/cancelled request, assigned truck or not
+  | "declined" // Stopped — rejected/cancelled request, assigned truck or not
+  // A partner withdrew its own request before approval. It is NOT a decline
+  // (nobody at Petroline decided it) and it is NOT gone: the Transport Manager
+  // must still see that the request existed and that the partner pulled it
+  // (Sheila/Fortune, 17 Nov 2026).
+  | "deleted";
 
 /**
  * A trip counts as "assigned" when ANY assignment signal exists. FO writes
@@ -71,6 +76,10 @@ const BUCKET_BY_STATUS: Record<string, TripBucket> = {
   // the yard has physically taken back.
   "Returned to Customer": "completed",
   "Returned to Fleet Ops": "completed",
+  // The partner withdrew it. Kept as a row, in its own bucket, so the TM's
+  // partner list can say "deleted by partner" instead of the request quietly
+  // vanishing from his screen.
+  "Deleted by Partner": "deleted",
 };
 
 export function tripBucket(
@@ -148,6 +157,7 @@ export function countBuckets(
     inTransit: 0,
     completed: 0,
     declined: 0,
+    deleted: 0,
   } satisfies Record<TripBucket, number>;
   for (const trip of trips) counts[tripBucket(trip)] += 1;
   return counts;
@@ -211,6 +221,8 @@ export const PARTNER_QUEUE_RANK: Record<PartnerUiStatus, number> = {
   "In transit": 5,
   Completed: 6,
   Declined: 7,
+  // Withdrawn by the partner: closed, and below everything still running.
+  Deleted: 8,
 };
 
 /**
@@ -249,6 +261,7 @@ export const PARTNER_PORTAL_RANK: Record<PartnerUiStatus, number> = {
   Scheduled: 5,
   Completed: 6,
   Declined: 7,
+  Deleted: 8,
 };
 
 /** Partner-portal priority order: act-on-me rank first, newest first inside it. */
@@ -285,7 +298,74 @@ export function partnerPortalOrder(
  *   Declined ↔ Declined    Returned ↔ Pending + the TM's correction note
  */
 export type PartnerUiStatus =
-  "Pending" | "Seen" | "Assigned" | "Scheduled" | "Declined" | "In transit" | "Completed" | "Returned";
+  | "Pending"
+  | "Seen"
+  | "Assigned"
+  | "Scheduled"
+  | "Declined"
+  | "In transit"
+  | "Completed"
+  | "Returned"
+  // Withdrawn by the partner before Petroline approved it.
+  | "Deleted";
+
+/**
+ * EVERY STATUS A PARTNER MAY STILL CHANGE — one list, three readers.
+ *
+ * The dashboard's row menu, the ticket's Modify button and the server's own
+ * PATCH rule all decide "can they edit?" separately, and they had drifted: the
+ * API and the ticket accepted Scheduled while the dashboard's menu hid the
+ * action, so a partner with a scheduled request had no way in at all. This is
+ * the api's list; import it instead of writing a fourth one.
+ */
+// NOTHING PAST APPROVAL (owner word, 17 Nov 2026: "after approval no delete or
+// edit it instead the TM will return it back"). Once the Transport Manager has
+// approved the request, the partner's hands come off it; if it needs changing,
+// the TM sends it back, it lands as Requested with his note, and editing opens
+// again. Approved, Approved for Dispatch and Scheduled used to be editable here,
+// which let a partner rework a request the yard had already committed to.
+export const PARTNER_EDITABLE_STATUSES = ["Requested", "Draft", "Awaiting Approval"] as const;
+
+export function isPartnerEditableStatus(status: string | null | undefined): boolean {
+  return !!status && (PARTNER_EDITABLE_STATUSES as readonly string[]).includes(status);
+}
+
+/**
+ * CAN THE PARTNER STILL CANCEL THIS ONE THEMSELVES?
+ *
+ * Owner word, 20 Nov 2026 (Fortune, on Saba's order): a request that has been
+ * SEEN but has no truck on it is still the partner's to pull. Before this the
+ * hold ended at the Transport Manager's first read, so a partner who wanted an
+ * order cancelled had to ring staff and ask them to delete the row for them —
+ * the dashboard even offered Delete on a Seen request and the server answered
+ * 403.
+ *
+ * The one boundary now is ASSIGNMENT, not approval: the moment Fleet Ops hangs
+ * a vehicle or a driver on the request it belongs to the yard, and the TM
+ * cancels it instead. Editing is untouched — past approval the TM returns it.
+ *
+ * The server applies this same rule in DELETE /api/trips/:id; both partners'
+ * screens read THIS function so neither can offer a button that 403s.
+ */
+export const PARTNER_WITHDRAWABLE_STATUSES = [
+  "Requested",
+  "Draft",
+  "Approved",
+  "Approved for Dispatch",
+  "Awaiting Approval",
+  "Stopped",
+] as const;
+
+export function isPartnerWithdrawable(
+  trip: Pick<Trip, "status" | "headId" | "truckReg" | "driverId" | "driverName">,
+): boolean {
+  const status = String(trip.status ?? "").trim();
+  // A declined request is already closed — clearing it off their list is not an
+  // approval being undone, and there is nothing left to unassign.
+  if (status === "Stopped") return true;
+  if (!(PARTNER_WITHDRAWABLE_STATUSES as readonly string[]).includes(status)) return false;
+  return !hasAssignment(trip);
+}
 
 export function toPartnerUiStatus(
   trip: Pick<Trip, "status" | "headId" | "truckReg" | "driverId" | "driverName">,
@@ -311,6 +391,8 @@ export function toPartnerUiStatus(
       return "Completed";
     case "declined":
       return "Declined";
+    case "deleted":
+      return "Deleted";
   }
 }
 

@@ -21,7 +21,7 @@ import {
   displayRequestedTruckType,
   displayTruckAssigned,
 } from "@/lib/fleetopsx/display-ids";
-import { dispatchSearchText, matchesQuery } from "@/lib/fleetopsx/search-match";
+import { dispatchSearchText, matchesFields } from "@/lib/fleetopsx/search-match";
 import {
   CustomRangePicker,
   PeriodFilter,
@@ -134,6 +134,8 @@ const STATUS_FILTERS: Array<"All" | PartnerUiStatus> = [
   "In transit",
   "Completed",
   "Declined",
+  // A partner withdrew the request before approval — the TM still sees the row.
+  "Deleted",
 ];
 
 /** Same palette the partner portal uses for these labels. */
@@ -160,6 +162,9 @@ function statusPillClass(status: PartnerUiStatus) {
       return "bg-[#CB30E0] text-white";
     case "Completed":
       return "bg-[#007AFF] text-white";
+    case "Deleted":
+      // Grey outline: withdrawn by the partner, not a decision Petroline made.
+      return "border border-[#C4CAD2] bg-[#F1F2F4] text-[#5C6470]";
   }
 }
 
@@ -208,7 +213,7 @@ function ReadOnlyField({ label, value }: { label: string; value?: string }) {
  *    after assignment still reads as Declined everywhere (never "In transit").
  */
 function requestActions(status: PartnerUiStatus) {
-  const ended = status === "Declined" || status === "Completed";
+  const ended = status === "Declined" || status === "Completed" || status === "Deleted";
   return {
     canMarkSeen: status === "Pending",
     canSendBack: !ended,
@@ -327,8 +332,18 @@ function AdminPartnerRequests() {
     // sites and both ends of the run. Spaces and punctuation in the query are
     // ignored, so "KSF 72 YF" finds the plate stored as "KSF72YF" and "p-017"
     // finds cap "P017". The status word stays searchable too.
-    const hay = `${requestId(t)} ${dispatchSearchText(t)} ${displayCapFromTrip(t)} ${displayPlateFromTrip(t)} ${toPartnerUiStatus(t)}`;
-    return matchesQuery(hay, query);
+    // Same rule as the dispatch board: a typed truck number is that truck, never
+    // a fragment of a longer code and never two fields read as one string.
+    return matchesFields(
+      [
+        requestId(t),
+        dispatchSearchText(t),
+        displayCapFromTrip(t),
+        displayPlateFromTrip(t),
+        toPartnerUiStatus(t),
+      ],
+      query,
+    );
   });
 
   const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));

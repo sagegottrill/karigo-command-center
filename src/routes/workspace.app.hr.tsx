@@ -1,3 +1,4 @@
+import { REQUEST_AUTHORIZE_ROLES } from "@/lib/fleetopsx/engineering-helpers";
 import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
 import { PAGE_SIZE } from "@/lib/fleetopsx/pagination";
 import { ChevronLeft, ChevronRight, Pencil, Search, Trash2, UserPlus } from "lucide-react";
@@ -72,7 +73,7 @@ const STAFF_STATUS_FILTERS = ["All", "Active", "On Leave", "Suspended"] as const
 type StaffStatusWord = (typeof STAFF_STATUS_FILTERS)[number];
 
 /** The roles whose portal this page is when they open it: see `isManager`. */
-const MANAGER_ROLES = ["Transport Manager", "Platform Admin"];
+const MANAGER_ROLES = REQUEST_AUTHORIZE_ROLES;
 
 /**
  * Who maintains the staff record, and who may only read it.

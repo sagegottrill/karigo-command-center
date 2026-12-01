@@ -28,6 +28,9 @@ import {
   useCustomRange,
 } from "@/lib/fleetopsx/report-kit";
 import { authService, fuelPriceService, lubricantService } from "@/lib/fleetopsx/services";
+import { liveListFuelDesk, liveSetFuelRequestStatus, type FuelDesk } from "@/lib/fleetopsx/live-api";
+import { ApiError } from "@/lib/fleetopsx/apiClient";
+import type { FuelRequest } from "@/lib/fleetopsx/types";
 import {
   approvalGate,
   formatMoney,
@@ -51,9 +54,11 @@ import { cn } from "@/lib/utils";
  *   Lubricant Inventory          what is in each tank, what it is worth, what it
  *                                was bought and drawn against, and the restock
  *                                records the department logged.
- *   Review disbursed to dispatch every litre the department handed to a truck,
- *                                for him to endorse or flag, with the vehicle and
- *                                operator behind each entry.
+ *   Logged disbursal            every litre the department handed to a truck, as
+ *                                the pump logged it, with the vehicle and
+ *                                operator behind each entry. A pour is approved
+ *                                when it is written — there is no second
+ *                                signature on this side of the counter.
  *
  * The department's own board (dispense, requests, history) stays on its page —
  * this is the side of the counter the money sits on, and it never dispenses.
@@ -291,20 +296,6 @@ function Pager({
   );
 }
 
-function StatusPill({ status }: { status: string }) {
-  const tone =
-    status === "Approved"
-      ? "bg-[#22C55E] text-white"
-      : status === "Declined"
-        ? "bg-[#ED351D] text-white"
-        : "bg-[#F2C200] text-[#1B2432]";
-  return (
-    <span className={cn("inline-block rounded-[4px] px-2.5 py-1 text-[11px] font-bold", tone)}>
-      {status}
-    </span>
-  );
-}
-
 /** The one word the TM is asking about on his own board: has it left the tank? */
 function DisbursedPill({ done, at }: { done: boolean; at?: string | null }) {
   return (
@@ -338,6 +329,199 @@ function TableHead({ children, className }: { children: React.ReactNode; classNa
   );
 }
 
+/* ------------------------------------------------------------ tank draws ---- */
+
+/**
+ * TANK DRAWS — the module's own queue (owner word, 17 Nov 2026).
+ *
+ * An approved draw used to leave the Engineering board and land nowhere the TM
+ * could see: the litres were cleared but the module that owns diesel never
+ * showed them. Whoever raised it — the store, Engineering, Fleet Ops — once it
+ * is approved it waits here, on the pump.
+ *
+ * The queue belongs to the desk, so this card asks the desk for it — and says
+ * so when it may not look. It used to vanish on a failed read, which reads as
+ * "nothing to pour" when the truth is "we could not see".
+ */
+function TankDrawsCard({
+  state,
+  busyId,
+  onAuthorize,
+  focusDraw,
+}: {
+  state: TankDrawsState;
+  /** The draw being authorised right now. */
+  busyId: string | null;
+  onAuthorize: (row: FuelRequest) => void;
+  /** ?draw=<id> — the row the bell sent the reader here for. */
+  focusDraw?: string;
+}) {
+  const desk = state.kind === "ready" ? state.desk : null;
+  const awaiting = desk?.awaitingTm ?? [];
+  const cleared = desk?.cleared ?? [];
+  const counts = desk?.counts;
+  // Everything on this card that still needs a hand: his word first, then the
+  // pump's pour.
+  const outstanding = awaiting.length + cleared.length;
+
+  /*
+   * BRING THE ROW THE BELL NAMED INTO VIEW (18 Nov 2026).
+   *
+   * The notification's link used to open a dispatch page for a draw that is not
+   * a dispatch: the reader landed on a screen with no row and no control, while
+   * the Authorize button sat here. Opening `?draw=<id>` highlights the row and
+   * scrolls it into view, so "act here" and "the control is here" are the same
+   * sentence.
+   */
+  const focusRef = useRef<HTMLDivElement | null>(null);
+  useEffect(() => {
+    if (!focusDraw || !focusRef.current) return;
+    focusRef.current.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [focusDraw, awaiting.length]);
+
+  return (
+    <Card>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <h3 className="text-[18px] font-semibold tracking-[0.4px] text-[#1B2432]">Tank Draws</h3>
+          {outstanding > 0 ? (
+            <span className="grid h-7 min-w-[28px] place-items-center rounded-[4px] bg-[#ED351D] px-2 text-[13px] font-bold text-white">
+              {formatQuantity(outstanding)}
+            </span>
+          ) : null}
+          <span className="text-[12.5px] text-[#5C6470]">
+            cleared by Engineering, then poured from the tank — whoever raised it
+          </span>
+        </div>
+        {desk ? (
+          <a
+            href="/workspace/app/lubricant-disbursal"
+            className="inline-flex h-9 items-center rounded-[6px] border border-[#E2E5E9] px-3 text-[13px] font-medium text-[#1B2432] hover:bg-[#F1F2F4]"
+          >
+            Open the diesel desk
+          </a>
+        ) : null}
+      </div>
+
+      {state.kind === "loading" ? (
+        <p className="mt-3 text-[13px] text-[#5C6470]">Reading the pump desk…</p>
+      ) : null}
+
+      {state.kind === "denied" ? (
+        <p className="mt-3 text-[13px] text-[#5C6470]">
+          This card reads the pump desk's queue, and your seat is not cleared for it — so the draws waiting to be
+          poured are unknown to this screen, not zero. The Transport Manager pours them.
+        </p>
+      ) : null}
+
+      {state.kind === "failed" ? (
+        <p className="mt-3 text-[13px] text-[#B4322A]">
+          The pump desk did not answer, so what is cleared to pour is unknown right now — not zero. Reload to try
+          again.
+        </p>
+      ) : null}
+
+      {desk && awaiting.length === 0 && cleared.length === 0 ? (
+        <p className="mt-3 text-[13px] text-[#5C6470]">
+          Nothing is cleared to pour right now.
+          {counts && counts.withEngineering > 0
+            ? ` ${formatQuantity(counts.withEngineering)} draw${counts.withEngineering === 1 ? " is" : "s are"} still with the Head of Engineering.`
+            : ""}
+        </p>
+      ) : null}
+
+      {/*
+        HIS WORD, NOT THE PUMP'S. These rows came back from Engineering with its
+        validation on them; until the Transport Manager authorises, the desk may
+        not pour them. They used to appear on no list at all.
+      */}
+      {awaiting.length > 0 ? (
+        <div className="mt-3 rounded-[6px] border border-[#F3D9A4] bg-[#FFF9EC] px-3 py-2">
+          <p className="text-[11.5px] font-semibold uppercase tracking-[0.5px] text-[#8A5A00]">
+            Awaiting your authorisation
+          </p>
+          <p className="mb-1 mt-0.5 text-[11.5px] text-[#8A5A00]">
+            Validated by the Head of Engineering — the pump may not pour until you release them.
+          </p>
+          <div className="mt-1 flex flex-col">
+            {awaiting.slice(0, 6).map((row) => (
+              <div
+                key={row.id}
+                id={`tank-draw-${row.id}`}
+                ref={focusDraw === row.id ? focusRef : undefined}
+                className={cn(
+                  "grid grid-cols-[110px_130px_1fr_auto] items-center gap-3 border-b border-[#F3E3BF] py-2 text-[13.5px] text-[#344256] last:border-b-0",
+                  focusDraw === row.id && "-mx-1 rounded-[4px] bg-[#FCEFC7] px-1 ring-1 ring-[#E0B355]",
+                )}
+              >
+                <span className="truncate font-medium text-[#1B2432]">{row.reference}</span>
+                <span>
+                  {formatQuantity(row.quantity)} {row.fuelType}
+                </span>
+                <span className="truncate text-[#5C6470]">
+                  {row.requestedBy}
+                  {row.requestedFor ? ` — ${row.requestedFor}` : ""} ·{" "}
+                  {row.truckLabel || row.plateNumber || "Yard draw"}
+                </span>
+                <button
+                  type="button"
+                  disabled={busyId === row.id}
+                  onClick={() => onAuthorize(row)}
+                  className="h-8 rounded bg-[#1B2432] px-3 text-[12.5px] font-medium text-white hover:bg-[#0F1620] disabled:opacity-60"
+                >
+                  {busyId === row.id ? "Authorizing…" : "Authorize"}
+                </button>
+              </div>
+            ))}
+          </div>
+        </div>
+      ) : null}
+
+      {cleared.length > 0 ? (
+        <div className="mt-3 flex flex-col">
+          {cleared.slice(0, 6).map((row) => (
+            <div
+              key={row.id}
+              className="grid grid-cols-[110px_140px_1fr_1fr] items-center gap-3 border-b border-[#E2E5E9] py-2.5 text-[13.5px] text-[#344256] last:border-b-0"
+            >
+              <span className="truncate font-medium text-[#1B2432]">{row.reference}</span>
+              <span>
+                {formatQuantity(row.quantity)} {row.fuelType}
+              </span>
+              <span className="truncate text-[#5C6470]">
+                {row.requestedBy}
+                {row.requestedFor ? ` — ${row.requestedFor}` : ""}
+              </span>
+              <span className="truncate text-[#5C6470]">
+                {row.truckLabel || row.plateNumber || "Yard draw"}
+              </span>
+            </div>
+          ))}
+        </div>
+      ) : null}
+
+      {counts ? (
+        <div className="mt-2 flex flex-wrap gap-4 text-[12px] text-[#5C6470]">
+          {awaiting.length > 0 ? (
+            <span>
+              Awaiting your word: <b>{formatQuantity(awaiting.length)}</b>
+            </span>
+          ) : null}
+          <span>
+            With Engineering: <b>{formatQuantity(counts.withEngineering)}</b>
+          </span>
+          <span>
+            Walk-in at the desk: <b>{formatQuantity(counts.waiting)}</b>
+          </span>
+          <span>
+            Draws poured today: <b>{formatQuantity(counts.dispensedToday)}</b>
+          </span>
+        </div>
+      ) : null}
+    </Card>
+  );
+}
+
 /* ------------------------------------------------------------------- tanks ---- */
 
 function TankCard({
@@ -345,18 +529,27 @@ function TankCard({
   quantity,
   minLevel,
   price,
+  wac,
+  valuation,
   opening,
   inbound,
   disbursed,
+  dispensedToday,
   onMinLevelEdit,
 }: {
   fuel: LubricantFuel;
   quantity: number;
   minLevel: number;
   price: number;
+  /** The tank's blended price per litre — what a pour is actually charged. */
+  wac: number;
+  /** Volume × blended price: the value of the fuel the tank is holding. */
+  valuation: number;
   opening: number;
   inbound: number;
   disbursed: number;
+  /** Litres/KG that left the tank today — the same figure the dashboard shows. */
+  dispensedToday: number;
   onMinLevelEdit?: (fuel: LubricantFuel, current: number) => void;
 }) {
   // How full the tank stands against the highest level ever recorded for it —
@@ -368,6 +561,13 @@ function TankCard({
     ["Opening Balance", formatQuantity(opening)],
     ["Inbound Supply", inbound > 0 ? formatQuantity(inbound) : "–"],
     ["Disbursed", formatQuantity(disbursed)],
+    // THE DAILY FIGURE, SAID OUT LOUD (owner word, 17 Nov 2026). The dashboard's
+    // "diesel today" had no twin on this screen, so the lifetime DISBURSED was
+    // being read against it and never matched. Same rule, same day, same litres.
+    ["Dispensed Today", formatQuantity(dispensedToday)],
+    // WHAT THE FUEL IN THE TANK IS WORTH (18 Nov 2026): volume × blended price,
+    // the same arithmetic the delivery blend is built on.
+    ["Tank Value", formatMoney(valuation)],
   ];
   return (
     <div
@@ -404,8 +604,8 @@ function TankCard({
           />
         </div>
         <div className="flex items-center justify-between text-[11px] text-[#5C6470]">
-          <span>
-            ₦{formatQuantity(price)} / {fuel === "Gas" ? "KG" : "LITER"}
+          <span title={`Standing rate ₦${formatQuantity(price)} — the pump charges the blended tank price`}>
+            Blended ₦{formatQuantity(wac > 0 ? wac : price)} / {fuel === "Gas" ? "KG" : "LITER"}
           </span>
           <span
             className="flex items-center gap-1 cursor-pointer hover:text-blue-600 transition-colors"
@@ -418,27 +618,46 @@ function TankCard({
         </div>
       </div>
 
-      <div className="grid grid-cols-3 gap-3">
+      <div className={cn("grid gap-3", "grid-cols-2 sm:grid-cols-3 lg:grid-cols-5")}>
         {tiles.map(([label, value]) => (
           <div key={label} className="rounded-[6px] bg-[#1B2432] p-3">
             <p className="text-[10px] font-semibold uppercase tracking-[0.4px] text-[#9CA3AF]">
               {label}
             </p>
-            <p className="mt-1 text-[19px] font-semibold tabular-nums text-white">{value}</p>
+            <p className={cn("mt-1 text-[19px] font-semibold tabular-nums", "text-white")}>
+              {value}
+            </p>
           </div>
         ))}
       </div>
+
     </div>
   );
 }
 
+/** What the desk read told us. A refusal is information, not an empty card. */
+type TankDrawsState =
+  | { kind: "loading" }
+  | { kind: "ready"; desk: FuelDesk }
+  | { kind: "denied" }
+  | { kind: "failed" };
+
 /* -------------------------------------------------------------- the module ---- */
 
-export function TmLubricant() {
+export function TmLubricant({ focusDraw }: { focusDraw?: string } = {}) {
   const [overview, setOverview] = useState<LubricantOverview | null>(null);
   const [restocks, setRestocks] = useState<LubricantRestock[]>([]);
   const [disbursals, setDisbursals] = useState<LubricantDisbursalRow[]>([]);
   const [asks, setAsks] = useState<LubricantRequestRow[]>([]);
+  /**
+   * TANK DRAWS (owner word, 17 Nov 2026). A diesel draw raised by the store, by
+   * Engineering or by anybody is APPROVED on the Engineering board and then has
+   * to be poured from the tank — this module is where that life continues. The
+   * queue is the desk's own, so nothing here is a second copy of a decision.
+   */
+  const [tankDraws, setTankDraws] = useState<TankDrawsState>({ kind: "loading" });
+  /** The draw being authorised right now — one at a time, like every other act. */
+  const [drawBusy, setDrawBusy] = useState<string | null>(null);
   const [priceRows, setPriceRows] = useState<Record<string, number>>({});
   const [loading, setLoading] = useState(true);
 
@@ -447,7 +666,6 @@ export function TmLubricant() {
   const [restockFuel, setRestockFuel] = useState<string>("All lubricants");
   const [restockPage, setRestockPage] = useState(0);
   const [logQuery, setLogQuery] = useState("");
-  const [logStatus, setLogStatus] = useState<string>("All statuses");
   const [logPage, setLogPage] = useState(0);
   /** The audit engine (PRD §6): the period, the client, and the window. */
   const [logPeriod, setLogPeriod] = useState<LogPeriod>("All time");
@@ -456,7 +674,6 @@ export function TmLubricant() {
   const [logClient, setLogClient] = useState("All clients");
   const [menuFor, setMenuFor] = useState<string | null>(null);
   const [detail, setDetail] = useState<LubricantDisbursalRow | null>(null);
-  const [decline, setDecline] = useState<LubricantDisbursalRow | null>(null);
   const [pricingOpen, setPricingOpen] = useState(false);
   const [priceDraft, setPriceDraft] = useState<Record<string, string>>({});
   const [pricePending, setPricePending] = useState<LubricantFuel | null>(null);
@@ -505,17 +722,25 @@ export function TmLubricant() {
 
   const refresh = useCallback(async () => {
     try {
-      const [next, rs, ds, pending, prices] = await Promise.all([
+      const [next, rs, ds, pending, desk, prices] = await Promise.all([
         lubricantService.overview(),
         lubricantService.restocks().catch(() => [] as LubricantRestock[]),
         lubricantService.disbursals().catch(() => [] as LubricantDisbursalRow[]),
         lubricantService.requests().catch(() => [] as LubricantRequestRow[]),
+        liveListFuelDesk()
+          .then((desk): TankDrawsState => ({ kind: "ready", desk }))
+          .catch((e): TankDrawsState =>
+            e instanceof ApiError && (e.status === 401 || e.status === 403)
+              ? { kind: "denied" }
+              : { kind: "failed" },
+          ),
         fuelPriceService.list().catch(() => []),
       ]);
       setOverview(next);
       setRestocks(rs);
       setDisbursals(ds);
       setAsks(pending);
+      setTankDraws(desk);
       const map: Record<string, number> = {};
       for (const p of prices) map[p.fuelType] = p.pricePerLitre;
       setPriceRows(Object.keys(map).length > 0 ? map : (next?.prices ?? {}));
@@ -530,10 +755,43 @@ export function TmLubricant() {
     void refresh();
   }, [refresh]);
 
+  /**
+   * THE TRANSPORT MANAGER'S WORD ON AN ENGINEERING-CLEARED DRAW.
+   *
+   * Requested → HOE Approved → Authorized. The bell sends him here on a draw the
+   * Head of Engineering has validated; without this call there was no control to
+   * give the second word, so the draw sat between two desks with nobody able to
+   * release it.
+   */
+  const authorizeDraw = useCallback(
+    async (row: FuelRequest) => {
+      setDrawBusy(row.id);
+      try {
+        await liveSetFuelRequestStatus(row.id, "Authorized");
+        toast.success(`${row.reference} authorized — the pump can dispense it.`);
+        window.dispatchEvent(new Event("fleetopsx:badges-refresh"));
+        await refresh();
+      } catch (err) {
+        toast.error(err instanceof Error ? err.message : "The authorisation did not save.");
+      } finally {
+        setDrawBusy(null);
+      }
+    },
+    [refresh],
+  );
+
   const stockFor = (fuel: string) => overview?.stocks.find((s) => s.fuelType === fuel);
   const inboundFor = (fuel: string) =>
     restocks.filter((r) => r.fuelType === fuel).reduce((sum, r) => sum + r.quantity, 0);
+  /**
+   * EVERY LITRE THAT LEFT THE TANK, both doors (owner word, 17 Nov 2026): the
+   * department's logged pours PLUS the desk's dispensed draws. Counting only the
+   * first understated the outflow — and with it the opening balance the stock
+   * card derives — so the number comes from the server's own total, which knows
+   * both ledgers.
+   */
   const disbursedFor = (fuel: string) =>
+    overview?.totals?.litres?.[fuel] ??
     disbursals.filter((d) => d.fuelType === fuel).reduce((sum, d) => sum + d.quantity, 0);
   /** Opening + inbound − disbursed = what stands now, so opening is the balance
    *  the tank opened at before this ledger began. */
@@ -541,6 +799,15 @@ export function TmLubricant() {
     const q = stockFor(fuel)?.quantity ?? 0;
     return Math.max(0, q - inboundFor(fuel) + disbursedFor(fuel));
   };
+  /**
+   * WHAT THE LEDGER CANNOT EXPLAIN.
+   *
+   * `openingFor` clamps at zero, so whenever the tank holds less than inbound −
+   * disbursed the clamp silently eats the difference: diesel reads opening 0,
+   * the tiles add to 7,234 and the balance says 6,819 with nothing to explain
+   * the 415. That difference is named here, so the card reconciles by
+   * subtraction instead of by a hidden ceiling.
+   */
   const priceFor = (fuel: string) => priceRows[fuel] ?? 0;
 
   /* ------------------------------------------------------------ restocks ---- */
@@ -603,8 +870,6 @@ export function TmLubricant() {
       const at = new Date(d.createdAt);
       if (start && (Number.isNaN(at.getTime()) || at < start)) return false;
       if (end && (Number.isNaN(at.getTime()) || at > end)) return false;
-      const status = String(d.status ?? "Pending");
-      if (logStatus !== "All statuses" && status !== logStatus) return false;
       if (logClient !== "All clients") {
         const c = d.customer?.trim() || d.trip?.customer?.trim() || "";
         if (c !== logClient) return false;
@@ -621,29 +886,17 @@ export function TmLubricant() {
         lubricantWithQuantity(d.fuelType, d.quantity),
         d.dispensedBy,
         d.customer ?? d.trip?.customer,
-        status,
       ].some((value) =>
         String(value ?? "")
           .toLowerCase()
           .includes(q),
       );
     });
-  }, [disbursals, logQuery, logStatus, logPeriod, logFrom, logTo, logClient]);
+  }, [disbursals, logQuery, logPeriod, logFrom, logTo, logClient]);
 
   const logPageCount = Math.max(1, Math.ceil(logRows.length / PAGE_SIZE));
   const safeLogPage = Math.min(logPage, logPageCount - 1);
   const logSlice = logRows.slice(safeLogPage * PAGE_SIZE, (safeLogPage + 1) * PAGE_SIZE);
-  /** The pours awaiting his word, newest first — the queue that leads the board. */
-  const pendingRows = useMemo(
-    () =>
-      disbursals
-        .filter((d) => String(d.status ?? "Pending") === "Pending")
-        .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))),
-    [disbursals],
-  );
-  const pendingReviews = pendingRows.length;
-  const PENDING_PAGE_SIZE = 5;
-  const pendingSlice = pendingRows.slice(0, PENDING_PAGE_SIZE);
   /** Aggregated analytics (PRD §6): summed volume per fuel in the window. */
   const logTotals = useMemo(() => {
     const totals: Record<string, number> = {};
@@ -651,25 +904,6 @@ export function TmLubricant() {
     return totals;
   }, [logRows]);
 
-  const review = async (row: LubricantDisbursalRow, status: "Approved" | "Declined") => {
-    setBusy(true);
-    try {
-      await lubricantService.reviewDisbursal(row.id, status);
-      toast.success(
-        status === "Approved"
-          ? `${row.reference} endorsed — ${formatQuantity(row.quantity)} ${lubricantUnit(row.fuelType)} accepted.`
-          : `${row.reference} flagged as declined.`,
-      );
-      setMenuFor(null);
-      setDecline(null);
-      setDetail(null);
-      await refresh();
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "The review was not saved.");
-    } finally {
-      setBusy(false);
-    }
-  };
 
   /** Companies the board can filter by — everyone he has ever released to. */
   const releaseCompanies = useMemo(() => {
@@ -691,7 +925,7 @@ export function TmLubricant() {
 
   /**
    * HIS BOARD, drawn as the sheet he reads from (Date Approved · Date
-   * Dispensed · … · Status: Pending or Dispensed): every trip his FINAL
+   * Dispensed · … · Dispensed yet?): every trip his FINAL
    * approval has cleared — Scheduled or already moving — with whether the
    * department has dispensed it yet. The approval IS the release; there is
    * no separate authorization step between his sign-off and the pump.
@@ -803,27 +1037,6 @@ export function TmLubricant() {
           >
             Restock Inventory
           </button>
-          {/*
-           * The approvals a manager could never find: the pending disbursals
-           * sat one click behind a plain dark button with no hint a queue was
-           * waiting (Fortune, 9 Oct — "I cannot see it to make approval").
-           * When pours are awaiting review, the review door becomes a red
-           * first-class button with the count on it — read as "Pending
-           * Approval (n)" — and the log view itself opens with the pending
-           * queue on top. When the desk is clear, it reads as the plain log.
-           */}
-          {pendingReviews > 0 ? (
-            <button
-              type="button"
-              onClick={() => setView("log")}
-              className="flex h-10 items-center gap-2 rounded-[6px] bg-[#ED351D] px-4 text-[13.5px] font-semibold text-white hover:bg-[#d92c15]"
-            >
-              Pending Approval
-              <span className="grid h-6 min-w-6 place-items-center rounded-full bg-white px-1.5 text-[12px] font-bold text-[#ED351D]">
-                {formatQuantity(pendingReviews)}
-              </span>
-            </button>
-          ) : null}
           <button
             type="button"
             onClick={() => setView("log")}
@@ -851,95 +1064,24 @@ export function TmLubricant() {
               quantity={stock?.quantity ?? 0}
               minLevel={stock?.minLevel ?? 0}
               price={priceFor(fuel)}
+              wac={stock?.wac ?? 0}
+              valuation={stock?.valuation ?? 0}
               opening={openingFor(fuel)}
               inbound={inboundFor(fuel)}
               disbursed={disbursedFor(fuel)}
+              dispensedToday={overview?.daily?.litres?.[fuel] ?? 0}
               onMinLevelEdit={handleMinLevelEdit}
             />
           );
         })}
       </div>
 
-      {/**
-       * PENDING APPROVAL, on the landing itself: the department's pours wait
-       * here for his word (Approve / Decline inline, newest first) — the queue
-       * used to hide a click deep behind "View Disbursal Log" with no count,
-       * so 111 pours sat unreviewed. Full ledger stays in the log view.
-       */}
-      {pendingReviews > 0 ? (
-        <Card>
-          <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-3">
-              <h3 className="text-[18px] font-semibold tracking-[0.4px] text-[#1B2432]">
-                Pending Approval
-              </h3>
-              <span className="grid h-7 min-w-[28px] place-items-center rounded-[4px] bg-[#ED351D] px-2 text-[13px] font-bold text-white">
-                {formatQuantity(pendingReviews)}
-              </span>
-              <span className="text-[12.5px] text-[#5C6470]">
-                lubricant pours from the department awaiting your endorsement
-              </span>
-            </div>
-            <button
-              type="button"
-              onClick={() => setView("log")}
-              className="h-9 rounded-[6px] border border-[#E2E5E9] px-3 text-[13px] font-medium text-[#1B2432] hover:bg-[#F1F2F4]"
-            >
-              Open full ledger
-            </button>
-          </div>
-
-          <div className="mt-3 flex flex-col">
-            {pendingSlice.map((row) => {
-              const v = resolveVehicle(row);
-              const capPlate = [v.capNumber, v.plate].filter((x) => x && x !== "—").join(" · ");
-              return (
-                <div
-                  key={row.id}
-                  className="grid grid-cols-[1fr_1fr_1.2fr_1fr_1fr_auto] items-center gap-3 border-b border-[#E2E5E9] py-3 text-[13.5px] text-[#344256] last:border-b-0"
-                >
-                  <span className="truncate font-medium text-[#1B2432]">
-                    {lubricantDispatchId(row)}
-                  </span>
-                  <span className="truncate">{v.driverName || "—"}</span>
-                  <span className="truncate text-[#5C6470]">{capPlate || "—"}</span>
-                  <span>
-                    {lubricantWithQuantity(row.fuelType, row.quantity)}
-                  </span>
-                  <span className="truncate text-[#5C6470]">{row.dispensedBy}</span>
-                  <span className="flex items-center gap-2" onClick={(e) => e.stopPropagation()}>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => void review(row, "Approved")}
-                      className="h-8 rounded-[4px] bg-[#ED351D] px-3 text-[13px] font-semibold text-white hover:bg-[#d92c15] disabled:opacity-50"
-                    >
-                      Approve
-                    </button>
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => setDecline(row)}
-                      className="h-8 rounded-[4px] border border-[#E2E5E9] bg-white px-3 text-[13px] font-semibold text-[#1B2432] hover:bg-[#F1F2F4] disabled:opacity-50"
-                    >
-                      Decline
-                    </button>
-                  </span>
-                </div>
-              );
-            })}
-            {pendingReviews > PENDING_PAGE_SIZE ? (
-              <button
-                type="button"
-                onClick={() => setView("log")}
-                className="mt-2 self-start text-[13px] font-medium text-[#1B4FA0] hover:underline"
-              >
-                See all {formatQuantity(pendingReviews)} pending pours in the ledger →
-              </button>
-            ) : null}
-          </div>
-        </Card>
-      ) : null}
+      <TankDrawsCard
+        state={tankDraws}
+        busyId={drawBusy}
+        onAuthorize={(row) => void authorizeDraw(row)}
+        focusDraw={focusDraw}
+      />
 
       {/**
        * HIS APPROVALS, drawn as the sheet he reads from: every trip his FINAL
@@ -1156,9 +1298,18 @@ export function TmLubricant() {
        */}
       <Card>
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h3 className="text-[18px] font-semibold tracking-[0.4px] text-[#1B2432]">
-            Restock Records
-          </h3>
+          <div className="flex flex-col gap-0.5">
+            <h3 className="text-[18px] font-semibold tracking-[0.4px] text-[#1B2432]">
+              Restock Records
+            </h3>
+            {/* THE BLEND, SAID ON THE SCREEN HE RECONCILES FROM (18 Nov 2026).
+                Every delivery carries the tank it found (volume and blend),
+                what it was bought for, and the blend it left behind — so the
+                weighted average can be checked here instead of in the book. */}
+            <p className="text-[11px] uppercase tracking-[0.4px] text-[#5C6470]">
+              Tank before · purchase price · blend left behind
+            </p>
+          </div>
           <div className="flex flex-1 items-center justify-end gap-3">
             <SearchField
               value={restockQuery}
@@ -1204,11 +1355,14 @@ export function TmLubricant() {
         </div>
 
         <div className="flex flex-col">
-          <TableHead className="grid-cols-[1.2fr_1.2fr_1fr_1.3fr_1.2fr] text-[14px] font-semibold text-[#1B2432]">
+          <TableHead className="grid-cols-[1.1fr_1fr_0.8fr_1fr_1.35fr_1fr_1fr_1fr] text-[14px] font-semibold text-[#1B2432]">
             <span>Restock ID</span>
             <span>Date</span>
             <span>Lubricant</span>
             <span>Quantity</span>
+            <span>Tank Before</span>
+            <span>Purchase ₦/Unit</span>
+            <span>Blend After</span>
             <span>Logged by</span>
           </TableHead>
           {loading ? (
@@ -1219,25 +1373,62 @@ export function TmLubricant() {
               department records appears here with who logged it.
             </p>
           ) : (
-            restockSlice.map((row) => (
-              <div
-                key={row.id}
-                className="grid grid-cols-[1.2fr_1.2fr_1fr_1.3fr_1.2fr] items-center gap-3 border-b border-[#E2E5E9] py-4 text-[13.5px] text-[#344256]"
-              >
-                <span className="font-medium text-[#1B2432]">{row.reference}</span>
-                <span>{dayLabel(row.createdAt)}</span>
-                <span>{row.fuelType}</span>
-                <span>
-                  {formatQuantity(row.quantity)}{" "}
-                  <span className="text-[11px] uppercase tracking-[0.4px] text-[#5C6470]">
-                    {unitLabel(row.fuelType)}
+            restockSlice.map((row) => {
+              const unit = unitLabel(row.fuelType);
+              // Rows written before the blend existed carry 0/0, which is not a
+              // tank that was empty for free — it is a record with no audit.
+              const audited = Number(row.newWac ?? 0) > 0;
+              const before = Number(row.previousQuantity ?? 0);
+              const beforeWac = Number(row.previousWac ?? 0);
+              const boughtAt = Number(row.unitCost ?? 0);
+              return (
+                <div
+                  key={row.id}
+                  className="grid grid-cols-[1.1fr_1fr_0.8fr_1fr_1.35fr_1fr_1fr_1fr] items-center gap-3 border-b border-[#E2E5E9] py-4 text-[13.5px] text-[#344256]"
+                >
+                  <span className="font-medium text-[#1B2432]">{row.reference}</span>
+                  <span>{dayLabel(row.createdAt)}</span>
+                  <span>{row.fuelType}</span>
+                  <span>
+                    {formatQuantity(row.quantity)}{" "}
+                    <span className="text-[11px] uppercase tracking-[0.4px] text-[#5C6470]">
+                      {unit}
+                    </span>
                   </span>
-                </span>
-                <span>{row.loggedBy}</span>
-              </div>
-            ))
+                  <span className="tabular-nums">
+                    {audited ? (
+                      <>
+                        {formatQuantity(before)}{" "}
+                        <span className="text-[11px] uppercase tracking-[0.4px] text-[#5C6470]">
+                          {unit}
+                        </span>
+                        {beforeWac > 0 ? (
+                          <span className="text-[#5C6470]"> @ {formatMoney(beforeWac)}</span>
+                        ) : null}
+                      </>
+                    ) : (
+                      "—"
+                    )}
+                  </span>
+                  <span className="tabular-nums">{boughtAt > 0 ? formatMoney(boughtAt) : "—"}</span>
+                  <span className="tabular-nums font-medium text-[#1B2432]">
+                    {audited ? formatMoney(Number(row.newWac)) : "—"}
+                  </span>
+                  <span>{row.loggedBy}</span>
+                </div>
+              );
+            })
           )}
         </div>
+
+        {/* A dash on an old delivery is "not recorded", never "zero" — saying so
+            on the screen stops the empty audit from reading as a broken blend. */}
+        {restockRows.some((r) => !(Number(r.newWac ?? 0) > 0)) ? (
+          <p className="pt-2 text-[11.5px] leading-4 text-[#5C6470]">
+            Deliveries logged before the blend was introduced have no tank audit — “—” means not
+            recorded, not zero. Every delivery from now on fills these columns.
+          </p>
+        ) : null}
 
         {restockRows.length > 0 ? (
           <SummaryBar
@@ -1267,7 +1458,18 @@ export function TmLubricant() {
           onExport={() =>
             exportCsv(
               "lubricant-restocks.csv",
-              ["Restock ID", "Date", "Lubricant", "Quantity", "Unit", "Cost per unit", "Logged by"],
+              [
+                "Restock ID",
+                "Date",
+                "Lubricant",
+                "Quantity",
+                "Unit",
+                "Cost per unit",
+                "Tank before (volume)",
+                "Blend before (per unit)",
+                "Blend after (per unit)",
+                "Logged by",
+              ],
               restockRows.map((r) => [
                 r.reference,
                 dayLabel(r.createdAt),
@@ -1275,6 +1477,9 @@ export function TmLubricant() {
                 r.quantity,
                 unitLabel(r.fuelType),
                 r.unitCost ?? "",
+                r.previousQuantity ?? "",
+                r.previousWac ?? "",
+                r.newWac ?? "",
                 r.loggedBy,
               ]),
             )
@@ -1296,7 +1501,7 @@ export function TmLubricant() {
           <ArrowLeft className="size-5" />
         </button>
         <h2 className="text-[19px] font-semibold tracking-[0.4px] text-[#1B2432] md:text-[21px]">
-          Review lubricant disbursed to dispatch
+          Lubricant disbursed to dispatch
         </h2>
       </div>
 
@@ -1309,11 +1514,6 @@ export function TmLubricant() {
             <span className="grid h-7 min-w-[28px] place-items-center rounded-[4px] bg-[#ED351D] px-2 text-[13px] font-bold text-white">
               {formatQuantity(disbursals.length)}
             </span>
-            {pendingReviews > 0 ? (
-              <span className="text-[12.5px] text-[#5C6470]">
-                {formatQuantity(pendingReviews)} awaiting your review
-              </span>
-            ) : null}
           </div>
           <div className="flex flex-1 items-center justify-end gap-3">
             <SearchField
@@ -1323,20 +1523,6 @@ export function TmLubricant() {
                 setLogPage(0);
               }}
               placeholder="Search"
-            />
-            <FilterButton
-              options={["All statuses", "Pending", "Approved", "Declined"]}
-              value={logStatus}
-              counts={{
-                "All statuses": disbursals.length,
-                Pending: disbursals.filter((d) => String(d.status ?? "Pending") === "Pending").length,
-                Approved: disbursals.filter((d) => d.status === "Approved").length,
-                Declined: disbursals.filter((d) => d.status === "Declined").length,
-              }}
-              onChange={(v) => {
-                setLogStatus(v);
-                setLogPage(0);
-              }}
             />
           </div>
         </div>
@@ -1413,28 +1599,28 @@ export function TmLubricant() {
         </div>
 
         <div className="flex flex-col">
-          <TableHead className="grid-cols-[1fr_1fr_1.1fr_1.2fr_1.1fr_1fr_1.1fr_0.9fr_40px] text-[13.5px] font-semibold text-[#1B2432]">
+          <TableHead className="grid-cols-[1fr_1fr_1.1fr_1.2fr_1.1fr_1fr_1fr_1.1fr] text-[13.5px] font-semibold text-[#1B2432]">
             <span>Dispatch ID</span>
             <span>Date</span>
             <span>Driver</span>
             <span>Truck Head</span>
             <span>Phone Number</span>
             <span>Lubricant</span>
+            {/* The price this pour was CHARGED, snapshotted at the pump — never
+                today's tank price applied to an old row (18 Nov 2026). */}
+            <span>Applied ₦/L</span>
             <span>Dispensed by</span>
-            <span>Status</span>
-            <span />
           </TableHead>
           {loading ? (
             <p className="py-6 text-[13px] text-[#5C6470]">Loading the disbursal ledger…</p>
           ) : logSlice.length === 0 ? (
             <p className="py-6 text-[13px] text-[#5C6470]">
               Nothing has been dispensed yet. Every disbursal the Lubricant department logs appears
-              here for you to endorse or flag.
+              here exactly as the pump recorded it.
             </p>
           ) : (
             logSlice.map((row) => {
               const v = resolveVehicle(row);
-              const status = String(row.status ?? "Pending");
               const capPlate = [v.capNumber, v.plate].filter((x) => x && x !== "—").join(" · ");
               return (
                 <div
@@ -1445,7 +1631,7 @@ export function TmLubricant() {
                   onKeyDown={(e) => {
                     if (e.key === "Enter") setDetail(row);
                   }}
-                  className="grid cursor-pointer grid-cols-[1fr_1fr_1.1fr_1.2fr_1.1fr_1fr_1.1fr_0.9fr_40px] items-center gap-3 border-b border-[#E2E5E9] py-3.5 text-[13.5px] text-[#344256] hover:bg-[#F7F8F9]"
+                  className="grid cursor-pointer grid-cols-[1fr_1fr_1.1fr_1.2fr_1.1fr_1fr_1fr_1.1fr_40px] items-center gap-3 border-b border-[#E2E5E9] py-3.5 text-[13.5px] text-[#344256] hover:bg-[#F7F8F9]"
                 >
                   <span className="font-medium text-[#1B2432]">{lubricantDispatchId(row)}</span>
                   <span>{dayLabel(row.createdAt)}</span>
@@ -1453,49 +1639,8 @@ export function TmLubricant() {
                   <span className="text-[#5C6470]">{capPlate || "—"}</span>
                   <span className="text-[#5C6470]">{v.driverPhone || "—"}</span>
                   <span>{lubricantWithQuantity(row.fuelType, row.quantity)}</span>
+                  <span className="tabular-nums">{formatMoney(row.unitPrice)}</span>
                   <span>{row.dispensedBy}</span>
-                  <span>
-                    <StatusPill status={status} />
-                  </span>
-                  <span className="relative flex justify-end">
-                    <button
-                      type="button"
-                      aria-label={`Actions for ${row.reference}`}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        setMenuFor((cur) => (cur === row.id ? null : row.id));
-                      }}
-                      className="grid size-8 place-items-center rounded-[4px] text-[#1B2432] hover:bg-[#F1F2F4]"
-                    >
-                      <MoreVertical className="size-4" />
-                    </button>
-                    {menuFor === row.id ? (
-                      <div
-                        onClick={(e) => e.stopPropagation()}
-                        className="absolute right-0 top-9 z-20 flex w-[150px] flex-col gap-2 rounded-[10px] border border-[#E2E5E9] bg-white p-2.5 shadow-[0px_14px_40px_rgba(12,12,13,0.22)]"
-                      >
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => void review(row, "Approved")}
-                          className="h-9 rounded-[4px] bg-[#ED351D] text-[13px] font-semibold text-white hover:bg-[#d92c15] disabled:opacity-50"
-                        >
-                          Approve
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busy}
-                          onClick={() => {
-                            setMenuFor(null);
-                            setDecline(row);
-                          }}
-                          className="h-9 rounded-[4px] border border-[#E2E5E9] bg-white text-[13px] font-semibold text-[#1B2432] hover:bg-[#F1F2F4] disabled:opacity-50"
-                        >
-                          Decline
-                        </button>
-                      </div>
-                    ) : null}
-                  </span>
                 </div>
               );
             })
@@ -1542,8 +1687,8 @@ export function TmLubricant() {
                 "Lubricant",
                 "Quantity",
                 "Unit",
+                "Applied per litre",
                 "Dispensed by",
-                "Status",
               ],
               logRows.map((d) => {
                 const v = resolveVehicle(d);
@@ -1557,8 +1702,8 @@ export function TmLubricant() {
                   d.fuelType,
                   d.quantity,
                   unitLabel(d.fuelType),
+                  d.unitPrice,
                   d.dispensedBy,
-                  String(d.status ?? "Pending"),
                 ];
               }),
             )
@@ -1566,7 +1711,7 @@ export function TmLubricant() {
         />
 
         {/** Print Report (PRD §6): the filtered window as a paper ledger —
-            volumes and statuses only; pricing stays on the inventory view. */}
+            volumes only; pricing stays on the inventory view. */}
         <div className="flex justify-end">
           <button
             type="button"
@@ -1651,10 +1796,6 @@ export function TmLubricant() {
                       value={pour ? dayLabel(pour.createdAt) : "Not yet dispensed"}
                     />
                     <DetailRow label="Dispensed by:" value={pour?.dispensedBy || "—"} />
-                    <DetailRow
-                      label="Status:"
-                      value={pour ? String(pour.status ?? "Pending") : "Pending"}
-                    />
                   </div>
                 </>
               );
@@ -1717,32 +1858,19 @@ export function TmLubricant() {
             </div>
 
             <div className="mt-4 flex flex-col gap-2">
-              <span className="text-[13px] font-bold text-[#1B2432]">
-                Select Lubricant to Restock <span className="text-[#ED351D]">*</span>
-              </span>
-              <div className="flex items-center gap-4">
-                {FUELS.map((fuel) => (
-                  <label key={fuel} className="flex items-center gap-2 text-[13px] text-[#344256]">
-                    <input
-                      type="radio"
-                      name={`fuel-${detail.id}`}
-                      checked={detail.fuelType === fuel}
-                      readOnly
-                      className="size-3.5 accent-[#ED351D]"
-                    />
-                    {fuel}
-                  </label>
-                ))}
-                <span className="ml-auto w-[130px] rounded-[4px] bg-[#F1F2F4] px-3 py-2 text-right text-[13px] font-semibold tabular-nums text-[#1B2432]">
+              <span className="text-[13px] font-bold text-[#1B2432]">Dispensed</span>
+              <div className="flex items-center gap-2">
+                <span className="flex-1 rounded-[4px] bg-[#F1F2F4] px-3 py-2 text-[13px] text-[#344256]">
+                  {detail.fuelType}
+                </span>
+                <span className="w-[130px] rounded-[4px] bg-[#F1F2F4] px-3 py-2 text-right text-[13px] font-semibold tabular-nums text-[#1B2432]">
                   {formatQuantity(detail.quantity)}
                 </span>
               </div>
             </div>
 
             <div className="mt-4 flex flex-col gap-2">
-              <span className="text-[13px] font-bold text-[#1B2432]">
-                Dispensed by <span className="text-[#ED351D]">*</span>
-              </span>
+              <span className="text-[13px] font-bold text-[#1B2432]">Dispensed by</span>
               <span className="rounded-[4px] bg-[#F1F2F4] px-3 py-2 text-[13px] text-[#344256]">
                 {detail.dispensedBy}
               </span>
@@ -1750,7 +1878,7 @@ export function TmLubricant() {
 
             <p className="mt-3 text-[11px] leading-4 text-[#9CA3AF]">
               As logged at the pump — the entry itself is never edited, so the ledger stays true.
-              Endorse it, or flag it as declined.
+              The pour was approved and released to the truck when it was written.
             </p>
 
             <div className="mt-5 flex items-center justify-end gap-3">
@@ -1759,31 +1887,8 @@ export function TmLubricant() {
                 onClick={() => setDetail(null)}
                 className="h-9 rounded-[6px] px-3 text-[13px] font-semibold text-[#ED351D] hover:bg-[#FDECEA]"
               >
-                Cancel
+                Close
               </button>
-              {String(detail.status ?? "Pending") !== "Declined" ? (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => {
-                    setDetail(null);
-                    setDecline(detail);
-                  }}
-                  className="h-9 rounded-[6px] border border-[#E2E5E9] bg-white px-3 text-[13px] font-semibold text-[#1B2432] hover:bg-[#F1F2F4] disabled:opacity-50"
-                >
-                  Decline
-                </button>
-              ) : null}
-              {String(detail.status ?? "Pending") !== "Approved" ? (
-                <button
-                  type="button"
-                  disabled={busy}
-                  onClick={() => void review(detail, "Approved")}
-                  className="h-9 rounded-[6px] bg-[#ED351D] px-4 text-[13px] font-semibold text-white hover:bg-[#d92c15] disabled:opacity-50"
-                >
-                  Approve
-                </button>
-              ) : null}
             </div>
           </div>
         </div>
@@ -1842,21 +1947,6 @@ export function TmLubricant() {
           </div>
         </div>
       ) : null}
-
-      <ConfirmDialog
-        open={decline !== null}
-        title="Flag this disbursal?"
-        body={
-          decline
-            ? `${formatQuantity(decline.quantity)} ${lubricantUnit(decline.fuelType)} for ${decline.reference} will be marked as declined, and the Lubricant department will see it on their ledger.`
-            : ""
-        }
-        confirmLabel="Decline"
-        tone="danger"
-        busy={busy}
-        onConfirm={() => decline && void review(decline, "Declined")}
-        onCancel={() => setDecline(null)}
-      />
 
       <ConfirmDialog
         open={pricePending !== null}

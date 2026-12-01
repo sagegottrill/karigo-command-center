@@ -27,6 +27,8 @@ import { PrismaClient } from '@prisma/client';
 
 const API = 'http://127.0.0.1:3001';
 const prisma = new PrismaClient();
+// Fixture cleanup: any notification this run produced is test data too.
+const TEST_STARTED = new Date();
 const REG = `TEST-MATRIX-${Date.now().toString().slice(-6)}`;
 const TAIL = `T-MATRIX-${Date.now().toString().slice(-6)}`;
 
@@ -175,6 +177,7 @@ try {
   console.log('\ncleaned up the fixture rows');
   console.log(problems.length ? `${problems.length} PROBLEM(S):` : 'every seat can do what its screen offers');
   for (const p of problems) console.log(' - ' + p);
+  await prisma.notification.deleteMany({ where: { createdAt: { gte: TEST_STARTED } } }).catch(() => {});
   await prisma.$disconnect();
   process.exit(problems.length ? 1 : 0);
 }

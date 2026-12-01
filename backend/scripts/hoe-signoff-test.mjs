@@ -13,6 +13,8 @@ import { PrismaClient } from '@prisma/client';
 
 const API = 'http://127.0.0.1:3001';
 const prisma = new PrismaClient();
+// Fixture cleanup: any notification this run produced is test data too.
+const TEST_STARTED = new Date();
 const REG = `TEST-SIGNOFF-${Date.now().toString().slice(-6)}`;
 const mint = (id, role, name) =>
   jwt.sign({ id, email: `${name.replace(/\s+/g, '.')}@test.local`, role, roles: [role], name }, process.env.JWT_SECRET, { expiresIn: '1h' });
@@ -56,5 +58,6 @@ try {
 } finally {
   if (wo) await prisma.workOrder.delete({ where: { id: wo } }).catch(() => {});
   console.log('cleaned up');
+  await prisma.notification.deleteMany({ where: { createdAt: { gte: TEST_STARTED } } }).catch(() => {});
   await prisma.$disconnect();
 }

@@ -14,6 +14,7 @@ import { SignaturePad } from "@/components/fleetopsx/signature-pad";
 import { adminService, authService, driverService, lubricantService } from "@/lib/fleetopsx/services";
 import {
   driverLabel,
+  formatMoney,
   formatQuantity,
   jobLocation,
   lubricantDispatchId,
@@ -274,6 +275,7 @@ export function RestockModal({
 }) {
   const [fuelType, setFuelType] = useState<LubricantFuel>(initialFuel ?? "Diesel");
   const [quantity, setQuantity] = useState("");
+  const [unitPrice, setUnitPrice] = useState("");
   const [confirming, setConfirming] = useState(false);
   const [saving, setSaving] = useState(false);
 
@@ -281,6 +283,7 @@ export function RestockModal({
     if (open) {
       setFuelType(initialFuel ?? "Diesel");
       setQuantity("");
+      setUnitPrice("");
       setConfirming(false);
     }
   }, [open, initialFuel]);
@@ -290,6 +293,33 @@ export function RestockModal({
   const amount = Number(quantity);
   const valid = Number.isFinite(amount) && amount > 0;
   const stockOf = (t: LubricantFuel) => stocks.find((s) => s.fuelType === t);
+  /**
+   * THE PRICE OF A DELIVERY IS THE TRANSPORT MANAGER'S (18 Nov 2026).
+   *
+   * The store floor and the fuel attendants restock litres and never money, so
+   * the price field exists only for the seats that own cost — the same masking
+   * the rest of the module keeps (PRD §2).
+   */
+  const canPrice = authService
+    .getRoles()
+    .some((r: string) => ["Transport Manager", "Platform Admin"].includes(r));
+  const tank = stockOf(fuelType);
+  const tankQty = Number(tank?.quantity ?? 0);
+  const tankWac = Number(tank?.wac ?? 0);
+  const price = Number(unitPrice);
+  const priced = canPrice && Number.isFinite(price) && price > 0;
+  /**
+   * THE PROJECTED BLEND, BEFORE SAVE.
+   *
+   * Same arithmetic the server runs inside its transaction — the new tanker is
+   * averaged against what the tank still holds. Shown live so a typed 15,000
+   * for a 1,500 delivery is caught on this screen instead of on the tank.
+   */
+  const projected =
+    priced && tankQty + amount > 0
+      ? (tankQty * tankWac + amount * price) / (tankQty + amount)
+      : tankWac;
+  const projectedLitres = tankQty + (Number.isFinite(amount) ? amount : 0);
 
   const submit = async () => {
     setSaving(true);
@@ -298,10 +328,14 @@ export function RestockModal({
         fuelType,
         quantity: amount,
         loggedBy: authService.getCurrentUser()?.name || "Transport Manager",
+        ...(priced ? { unitCost: price } : {}),
       });
       window.dispatchEvent(new Event("fleetopsx:badges-refresh"));
+      const blended = Number(res?.stock?.wac ?? projected);
       onDone(
-        `${res?.reference ?? "Restock"} logged — ${formatQuantity(amount)} ${lubricantUnit(fuelType)} of ${fuelType} added to the tank.`,
+        priced
+          ? `${res?.reference ?? "Restock"} logged — ${formatQuantity(amount)} ${lubricantUnit(fuelType)} of ${fuelType} added at ${formatMoney(price)}. The tank now blends to ${formatMoney(blended)}.`
+          : `${res?.reference ?? "Restock"} logged — ${formatQuantity(amount)} ${lubricantUnit(fuelType)} of ${fuelType} added to the tank.`,
       );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "The restock did not save.");
@@ -379,6 +413,43 @@ export function RestockModal({
           </div>
         </div>
 
+        {canPrice ? (
+          <div className="flex flex-col gap-2 rounded-lg bg-[#F1F2F4] p-3">
+            <div className="flex items-center justify-between gap-3">
+              <span className="text-[13px] font-medium tracking-[0.4px] text-[#141A1F]">
+                New Unit Price (₦ per {fuelType === "Gas" ? "KG" : "litre"})
+              </span>
+              <input
+                type="number"
+                min="0"
+                value={unitPrice}
+                onChange={(e) => setUnitPrice(e.target.value)}
+                placeholder={tankWac > 0 ? String(Math.round(tankWac)) : "Buy price"}
+                aria-label="New unit price"
+                className="h-9 w-[120px] rounded border border-[#E2E5E9] bg-white px-2 text-right text-[13.5px] text-[#141A1F] outline-none focus:border-[#1B2432]"
+              />
+            </div>
+            {/* The blend the tank will carry after this delivery — live. */}
+            <div className="flex items-center justify-between border-t border-[#E2E5E9] pt-2 text-[12.5px]">
+              <span className="text-[#5C6470]">Projected New Blended Price</span>
+              <span className="font-semibold tabular-nums text-[#1B2432]">
+                {formatMoney(projected)} / {fuelType === "Gas" ? "KG" : "L"}
+              </span>
+            </div>
+            <div className="flex items-center justify-between text-[12.5px]">
+              <span className="text-[#5C6470]">Tank after delivery</span>
+              <span className="tabular-nums text-[#1B2432]">
+                {formatQuantity(projectedLitres)} {lubricantUnit(fuelType).toLowerCase()} ·{" "}
+                {formatMoney(projectedLitres * projected)}
+              </span>
+            </div>
+            <p className="text-[11px] leading-4 text-[#5C6470]">
+              The blend only moves when a price is entered. It is the volume-weighted cost of everything in
+              the tank, and every pour is stamped with the blend of the day it was pumped.
+            </p>
+          </div>
+        ) : null}
+
         <div className="flex items-center justify-between gap-3 pt-1">
           <button
             type="button"
@@ -401,7 +472,9 @@ export function RestockModal({
       <ConfirmDialog
         open={confirming}
         busy={saving}
-        message={`Are you sure you want to add ${formatQuantity(amount)} ${lubricantUnit(fuelType)} of ${fuelType} to the tank?`}
+        message={`Are you sure you want to add ${formatQuantity(amount)} ${lubricantUnit(fuelType)} of ${fuelType} to the tank${
+          priced ? ` at ${formatMoney(price)} per ${fuelType === "Gas" ? "KG" : "litre"}` : ""
+        }?`}
         confirmLabel="Confirm"
         onCancel={() => setConfirming(false)}
         onConfirm={() => void submit()}

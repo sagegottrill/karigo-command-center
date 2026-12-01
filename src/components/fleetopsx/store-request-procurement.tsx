@@ -1,4 +1,4 @@
-import { ChevronDown } from "lucide-react";
+import { Plus, X } from "lucide-react";
 import { useMemo, useState } from "react";
 import { toast } from "sonner";
 import {
@@ -6,15 +6,13 @@ import {
   ModalField,
   ModalShell,
   FAMILY_LABEL,
-  FAMILY_OPTIONS,
-  familyFromOption,
   familyOfItem,
   inputClass,
-  type ItemFamily,
 } from "@/components/fleetopsx/store-portal";
 import { fetchApi } from "@/lib/fleetopsx/apiClient";
 import { authService } from "@/lib/fleetopsx/services";
-import type { InventoryItem, ProcurementRequest } from "@/lib/fleetopsx/types";
+import { lastAskedBy, rememberAskedBy } from "@/lib/fleetopsx/asked-by";
+import type { InventoryItem } from "@/lib/fleetopsx/types";
 import { cn } from "@/lib/utils";
 
 const currentUserName = () =>
@@ -33,23 +31,45 @@ const NEW_PART_CATEGORIES: string[] = [
 ];
 
 /**
- * Request Procurement — the store asks the buying desk to buy a part.
+ * ONE LINE OF THE REQUEST.
  *
- * Two ways in, because the yard needs both:
+ * `query` is what the storeman has typed (or the code+name a pick wrote back),
+ * `itemId` is the shelf line when one was picked. A line with text and no pick
+ * is a part we do not stock — it travels by name, exactly as the single-item
+ * "New part" form did.
+ */
+type Draft = {
+  key: string;
+  query: string;
+  itemId: string;
+  name: string;
+  category: string;
+  quantity: string;
+};
+
+const blankLine = (): Draft => ({
+  key: Math.random().toString(36).slice(2, 9),
+  query: "",
+  itemId: "",
+  name: "",
+  category: NEW_PART_CATEGORIES[0] ?? "Spare Parts",
+  quantity: "",
+});
+
+/**
+ * Request Procurement — the store asks the buying desk to buy what it needs.
  *
- *   Registered inventory — a line already on the shelf. Its name and category
- *   auto-fill from the shelf row.
+ * ONE REQUEST, MANY ITEMS (owner word, 25 Nov 2026): "this particular truck
+ * needs battery, brake pad, oil and grease". The form used to take one part and
+ * one quantity, so a truck needing four things meant four requests, four
+ * approvals and four receipts. A line is now added with Add another item, and
+ * the truck the parts are for is named once — the store sends one request that
+ * Procurement approves once.
  *
- *   New part — a part the store has never stocked, so there is nothing to pick
- *   and nothing to auto-fill. The name is typed and the category is picked.
- *
- * NEITHER CARRIES A PRICE (TM's ruling, Nov 2026): the store raises the need and
- * the Procurement desk prices it. The Unit Cost field used to sit here and the
- * store's figure became the PO's price before a buyer had quoted anything — the
- * store is cost-blind elsewhere, so it is cost-blind here too.
- *
- * Either way the request lands on the Transport Manager's authorisation desk,
- * never straight into stock.
+ * Both kinds of line live in the same request: a shelf line (picked from
+ * Registered inventory, carrying its SKU and category) and a part we do not
+ * stock (typed, filed under a category). NEITHER CARRIES A PRICE (TM's ruling,
+ * Nov 2026): the store raises the need, Procurement prices it.
  */
 export function RequestProcurementModal({
   items,
@@ -63,75 +83,110 @@ export function RequestProcurementModal({
   /** Pre-picked when the row menu's "Procure Request" opened the modal. */
   initialItemId?: string;
 }) {
-  const [mode, setMode] = useState<"registered" | "new">("registered");
-  const [familyOption, setFamilyOption] = useState(FAMILY_OPTIONS[0] ?? "All Categories");
-  const [itemId, setItemId] = useState(initialItemId ?? "");
-  const [newName, setNewName] = useState("");
-  const [newCategory, setNewCategory] = useState(NEW_PART_CATEGORIES[0] ?? "Spare Parts");
-  const [quantity, setQuantity] = useState("");
+  const seed = useMemo<Draft>(() => {
+    const line = blankLine();
+    const picked = initialItemId ? items.find((i) => i.id === initialItemId) : null;
+    if (!picked) return line;
+    return { ...line, itemId: picked.id, query: `${picked.sku} — ${picked.name}` };
+  }, [initialItemId, items]);
+
+  const [lines, setLines] = useState<Draft[]>([seed]);
+  const [truck, setTruck] = useState("");
   const [note, setNote] = useState("");
-  const [requestedBy, setRequestedBy] = useState(currentUserName());
+  // Opens on the storeman's own name (remembered from their last request), not
+  // the desk's shared login — the buyer needs to know WHO asked.
+  const [requestedBy, setRequestedBy] = useState(lastAskedBy() || currentUserName());
   const [busy, setBusy] = useState(false);
 
-  const optionFamily = familyFromOption(familyOption);
-  const candidates = useMemo(
-    () => (optionFamily ? items.filter((i) => familyOfItem(i) === optionFamily) : items),
-    [items, optionFamily],
+  /** The code's own sequence: SP0160 before SP1091, never "alphabetical by name". */
+  const codeNumber = (sku: string) => Number(String(sku).replace(/\D/g, "")) || 0;
+  const shelf = useMemo(
+    () =>
+      [...items].sort(
+        (a, b) => codeNumber(a.sku) - codeNumber(b.sku) || String(a.sku).localeCompare(String(b.sku)),
+      ),
+    [items],
   );
-  const chosen = useMemo(() => candidates.find((i) => i.id === itemId) || null, [candidates, itemId]);
-
-  const pickItem = (id: string) => {
-    setItemId(id);
+  /** What a line's typing matches — codes first, in code order. */
+  const matchesFor = (text: string) => {
+    const q = text.trim().toLowerCase();
+    const list = q
+      ? shelf.filter(
+          (i) => String(i.sku).toLowerCase().includes(q) || String(i.name).toLowerCase().includes(q),
+        )
+      : shelf;
+    return list.slice(0, 8);
   };
 
-  const partLabel =
-    mode === "registered" ? chosen?.name ?? "" : newName.trim();
+  const patch = (key: string, next: Partial<Draft>) =>
+    setLines((rows) => rows.map((r) => (r.key === key ? { ...r, ...next } : r)));
+  const addLine = () => setLines((rows) => [...rows, blankLine()]);
+  const removeLine = (key: string) => setLines((rows) => rows.filter((r) => r.key !== key));
+
+  const pickItem = (line: Draft, item: InventoryItem) =>
+    patch(line.key, {
+      itemId: item.id,
+      query: `${item.sku} — ${item.name}`,
+      category: item.category || line.category,
+    });
+  const typeInLine = (line: Draft, text: string) =>
+    // Typing again unpicks the shelf line: the text is the request now.
+    patch(line.key, { query: text, itemId: "", name: text });
+
+  /** What the line actually asks for: the picked shelf row, or the typed name. */
+  const resolved = (line: Draft) => {
+    if (line.itemId) {
+      const item = items.find((i) => i.id === line.itemId);
+      if (item) return item;
+    }
+    const typed = line.query.trim();
+    if (!typed) return null;
+    const exact = shelf.find((i) => String(i.sku).toLowerCase() === typed.toLowerCase());
+    if (exact) return exact;
+    return { name: typed, sku: "", category: line.category } as InventoryItem;
+  };
+
+  const ready = lines
+    .map((line) => ({ line, item: resolved(line), quantity: Math.trunc(Number(line.quantity)) }))
+    .filter((r) => r.item && Number.isFinite(r.quantity) && r.quantity > 0);
 
   const submit = async () => {
-    if (mode === "registered" && !chosen) {
-      toast.error("Pick a line from the registered inventory, or switch to New part.");
+    if (!ready.length) {
+      toast.error("Add at least one item and how many are needed.");
       return;
     }
-    if (mode === "new" && !newName.trim()) {
-      toast.error("Name the part being bought.");
-      return;
-    }
-    if ((Number(quantity) || 0) <= 0) {
-      toast.error("How many units should be bought?");
+    const missingQty = lines.some((l) => resolved(l) && !(Math.trunc(Number(l.quantity)) > 0));
+    if (missingQty) {
+      toast.error("Give every item a quantity.");
       return;
     }
     setBusy(true);
-    // The PO lands in the procurement ledger with exactly the fields the model
-    // owns. A registered line keeps its SKU as the part name (the store re-reads
-    // it on delivery); a new part carries the typed name and no buying reference,
-    // so the server stamps its own PO tag. The category of a new part rides in
-    // the note — the ledger has no category column of its own.
-    const base: Partial<ProcurementRequest> = {
-      quantity: Number(quantity) || 0,
-      status: "Requested",
-      kind: "Part",
-      // Priced by Procurement, never by the store.
-      unitPrice: null,
-      date: new Date().toISOString(),
-      requestedBy: requestedBy.trim() || undefined,
-    };
-    const po: Partial<ProcurementRequest> =
-      mode === "registered" && chosen
-        ? {
-            ...base,
-            partName: chosen.sku,
-            linkedId: chosen.sku || chosen.id,
-            note: note.trim() || undefined,
-          }
-        : {
-            ...base,
-            partName: newName.trim(),
-            note:
-              [`New part · Category: ${newCategory}`, note.trim()].filter(Boolean).join(" · ") ||
-              undefined,
-          };
     try {
-      await fetchApi("/procurement", { method: "POST", body: JSON.stringify(po) });
+      const res = await fetchApi<{ created?: number; skipped?: string[]; linkedId?: string }>(
+        "/procurement",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            lines: ready.map((r) => ({
+              partName: r.item!.name || r.item!.sku,
+              quantity: r.quantity,
+              sku: r.item!.sku || undefined,
+              category: r.item!.category || undefined,
+              itemId: r.item!.id || undefined,
+            })),
+            truckReg: truck.trim() || undefined,
+            note: note.trim() || undefined,
+            requestedBy: requestedBy.trim() || undefined,
+            source: "Store",
+          }),
+        },
+      );
+      rememberAskedBy(requestedBy);
+      if (res?.skipped?.length) {
+        toast.warning(
+          `${res.skipped.join(", ")} already with the buying desk — the rest of the request was sent.`,
+        );
+      }
       await onDone();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "The request did not reach Procurement.");
@@ -142,143 +197,20 @@ export function RequestProcurementModal({
   return (
     <ModalShell
       title="Request Procurement"
-      subtitle="Request for purchase requisition to procurements"
+      subtitle="One request for the truck — add every item it needs"
       onClose={onClose}
-      width="max-w-[620px]"
+      width="max-w-[720px]"
     >
-      {/* Where the part comes from decides what the form asks for. */}
-      <div className="mb-3.5 flex items-center gap-2">
-        {(
-          [
-            { id: "registered", label: "Registered inventory" },
-            { id: "new", label: "New part" },
-          ] as const
-        ).map((option) => {
-          const active = mode === option.id;
-          return (
-            <button
-              key={option.id}
-              type="button"
-              onClick={() => setMode(option.id)}
-              className={cn(
-                "h-[34px] rounded-[6px] px-3 text-[13px] font-medium",
-                active
-                  ? "bg-[#1B2432] text-white"
-                  : "border border-[#E2E5E9] bg-white text-[#5C6470] hover:bg-[#F7F8FA]",
-              )}
-            >
-              {option.label}
-            </button>
-          );
-        })}
-      </div>
-
       <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-        {mode === "registered" ? (
-          <>
-            <ModalField label="Select Category">
-              <div className="relative">
-                <select
-                  value={familyOption}
-                  onChange={(e) => {
-                    setFamilyOption(e.target.value);
-                    setItemId("");
-                  }}
-                  className={cn(inputClass, "appearance-none pr-9")}
-                >
-                  {FAMILY_OPTIONS.map((c) => (
-                    <option key={c}>{c}</option>
-                  ))}
-                </select>
-                <ChevronDown className="pointer-events-none absolute right-3 top-1/2 size-4 -translate-y-1/2 text-[#5C6470]" />
-              </div>
-            </ModalField>
-            <ModalField label="Select from Registered Inventory">
-              <div className="relative">
-                <select
-                  value={itemId}
-                  onChange={(e) => pickItem(e.target.value)}
-                  className={cn(inputClass, "appearance-none pr-9")}
-                >
-                  <option value="">Select</option>
-                  {candidates.map((i) => (
-                    <option key={i.id} value={i.id}>
-                      {i.sku} — {i.name}
-                    </option>
-                  ))}
-                </select>
-                <ChevronDown className="pointer-events-none absolute right-3 top-1/2 size-4 -translate-y-1/2 text-[#5C6470]" />
-              </div>
-            </ModalField>
-            <ModalField label="Part Name" required>
-              <input
-                className={cn(inputClass, "bg-[#F7F8FA] text-[#5C6470]")}
-                readOnly
-                value={chosen?.name ?? ""}
-                placeholder="Fills from the shelf line you pick"
-              />
-            </ModalField>
-            <ModalField label="Category" required>
-              <input
-                className={cn(inputClass, "bg-[#F7F8FA] text-[#5C6470]")}
-                readOnly
-                value={chosen ? FAMILY_LABEL[familyOfItem(chosen)] : ""}
-                placeholder="Fills from the shelf line you pick"
-              />
-            </ModalField>
-          </>
-        ) : (
-          <>
-            <ModalField label="Part Name" required>
-              <input
-                className={inputClass}
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-                placeholder="e.g. 12mm hydraulic hose"
-              />
-            </ModalField>
-            <ModalField label="Category" required>
-              <div className="relative">
-                <select
-                  value={newCategory}
-                  onChange={(e) => setNewCategory(e.target.value)}
-                  className={cn(inputClass, "appearance-none pr-9")}
-                >
-                  {NEW_PART_CATEGORIES.map((c) => (
-                    <option key={c}>{c}</option>
-                  ))}
-                </select>
-                <ChevronDown className="pointer-events-none absolute right-3 top-1/2 size-4 -translate-y-1/2 text-[#5C6470]" />
-              </div>
-            </ModalField>
-          </>
-        )}
-
-        <ModalField label="Requested Quantity" required>
+        <ModalField label="For truck (cap or plate)">
           <input
-            type="number"
-            min={1}
             className={inputClass}
-            value={quantity}
-            onChange={(e) => setQuantity(e.target.value)}
-            placeholder="0"
+            value={truck}
+            onChange={(e) => setTruck(e.target.value)}
+            placeholder="e.g. P092 or KRD987YM"
+            autoComplete="off"
           />
         </ModalField>
-      </div>
-
-      <div className="mt-3.5">
-        <ModalField label="Procurement Note:">
-          <textarea
-            rows={3}
-            placeholder="e.g. critical stock depletion"
-            className="w-full rounded-[8px] border border-[#E2E5E9] bg-white px-3 py-2 text-[13.5px] text-[#1B2432] outline-none placeholder:text-[#9AA2AC] focus:border-[#ED351D]"
-            value={note}
-            onChange={(e) => setNote(e.target.value)}
-          />
-        </ModalField>
-      </div>
-
-      <div className="mt-3.5">
         <ModalField label="Requested by:" required>
           <input
             className={inputClass}
@@ -289,14 +221,143 @@ export function RequestProcurementModal({
         </ModalField>
       </div>
 
-      {partLabel && (Number(quantity) || 0) > 0 ? (
-        <div className="mt-3.5 flex items-center justify-between rounded-[8px] bg-[#EAF7F3] px-4 py-3">
-          <span className="text-[13.5px] font-semibold text-[#1B2432]">
-            {partLabel} × {Number(quantity) || 0}
+      <div className="mt-3.5">
+        <div className="mb-1.5 flex items-center justify-between">
+          <span className="text-[12.5px] font-semibold text-[#1B2432]">Items needed</span>
+          <span className="text-[11.5px] text-[#8E95A1]">
+            {ready.length} of {lines.length} ready
           </span>
-          <span className="text-[13.5px] font-medium text-[#7C8794]">
-            Price to be quoted by Procurement
-          </span>
+        </div>
+
+        <div className="flex flex-col gap-2.5">
+          {lines.map((line, index) => {
+            const matches = matchesFor(line.query);
+            const typed = line.query.trim();
+            const pickedItem = line.itemId ? items.find((i) => i.id === line.itemId) ?? null : null;
+            const onShelf = Boolean(pickedItem);
+            const newPart = Boolean(typed) && !onShelf;
+            return (
+              <div
+                key={line.key}
+                className="rounded-[10px] border border-[#E2E5E9] bg-[#FCFCFD] p-2.5"
+              >
+                <div className="flex items-start gap-2">
+                  <div className="min-w-0 flex-1">
+                    <div className="flex items-center gap-2">
+                      <span className="grid size-[20px] shrink-0 place-items-center rounded-full bg-[#1B2432] text-[10.5px] font-semibold text-white">
+                        {index + 1}
+                      </span>
+                      <input
+                        className={inputClass}
+                        value={line.query}
+                        onChange={(e) => typeInLine(line, e.target.value)}
+                        placeholder="Part code (SP0363) or name — a part we don't stock is typed here too"
+                        autoComplete="off"
+                        inputMode="search"
+                      />
+                    </div>
+
+                    {!onShelf && matches.length > 0 && (
+                      <div className="mt-1 max-h-[132px] overflow-y-auto rounded-[8px] border border-[#E2E5E9] bg-white">
+                        {matches.map((i) => (
+                          <button
+                            key={i.id}
+                            type="button"
+                            onClick={() => pickItem(line, i)}
+                            className="flex w-full items-baseline gap-2 px-2.5 py-1.5 text-left text-[12px] text-[#1B2432] hover:bg-[#F7F8FA]"
+                          >
+                            <span className="shrink-0 font-semibold">{i.sku}</span>
+                            <span className="truncate text-[#5C6470]">{i.name}</span>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    <p className="mt-1 text-[11px] text-[#8E95A1]">
+                      {onShelf
+                        ? `On record: ${pickedItem!.sku} · ${FAMILY_LABEL[familyOfItem(pickedItem!)]}`
+                        : newPart
+                          ? "Not on the shelf — Procurement buys it under this name."
+                          : "Pick the matching shelf line, or type the name of a part we do not stock."}
+                    </p>
+
+                    {newPart && (
+                      <select
+                        value={line.category}
+                        onChange={(e) => patch(line.key, { category: e.target.value })}
+                        className={cn(inputClass, "mt-1.5")}
+                      >
+                        {NEW_PART_CATEGORIES.map((c) => (
+                          <option key={c}>{c}</option>
+                        ))}
+                      </select>
+                    )}
+                  </div>
+
+                  <div className="w-[92px] shrink-0">
+                    <input
+                      type="number"
+                      min={1}
+                      className={inputClass}
+                      value={line.quantity}
+                      onChange={(e) => patch(line.key, { quantity: e.target.value })}
+                      placeholder="Qty"
+                    />
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => removeLine(line.key)}
+                    disabled={lines.length === 1}
+                    title={lines.length === 1 ? "A request needs one item" : "Remove this item"}
+                    className={cn(
+                      "grid size-[32px] shrink-0 place-items-center rounded-[6px] border border-[#E2E5E9] text-[#8A94A3]",
+                      lines.length === 1
+                        ? "cursor-not-allowed opacity-40"
+                        : "hover:border-[#F3D6D6] hover:text-[#B42318]",
+                    )}
+                  >
+                    <X className="size-3.5" />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        <button
+          type="button"
+          onClick={addLine}
+          className="mt-2.5 flex items-center gap-1.5 rounded-[6px] border border-dashed border-[#C9D2DC] px-3 py-1.5 text-[12.5px] font-medium text-[#41556B] hover:border-[#1B2432] hover:text-[#1B2432]"
+        >
+          <Plus className="size-3.5" /> Add another item
+        </button>
+      </div>
+
+      <div className="mt-3.5">
+        <ModalField label="Procurement Note:">
+          <textarea
+            rows={2}
+            placeholder="e.g. P092 needs these before it goes back on the road"
+            className="w-full rounded-[8px] border border-[#E2E5E9] bg-white px-3 py-2 text-[13.5px] text-[#1B2432] outline-none placeholder:text-[#9AA2AC] focus:border-[#ED351D]"
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+          />
+        </ModalField>
+      </div>
+
+      {ready.length > 0 ? (
+        <div className="mt-3.5 rounded-[8px] bg-[#EAF7F3] px-4 py-3">
+          <p className="text-[13px] font-semibold text-[#1B2432]">
+            {ready.length} item{ready.length === 1 ? "" : "s"}
+            {truck.trim() ? ` for ${truck.trim()}` : ""} in one request
+          </p>
+          <p className="mt-0.5 text-[11.5px] text-[#5C6470]">
+            {ready.map((r) => `${r.item!.name || r.item!.sku} ×${r.quantity}`).join(" · ")}
+          </p>
+          <p className="mt-1 text-[11.5px] font-medium text-[#7C8794]">
+            Price to be quoted by Procurement · approved there first, then sent to the Transport Manager.
+          </p>
         </div>
       ) : null}
 

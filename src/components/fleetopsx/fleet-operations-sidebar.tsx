@@ -1,5 +1,5 @@
 import { Link, useRouterState } from "@tanstack/react-router";
-import { Bell, ClipboardList, History, LogOut, MapPinCheck, MessageSquare, MoreVertical, Navigation, Truck } from "lucide-react";
+import { Bell, ClipboardList, Fuel, History, LogOut, MapPinCheck, MessageSquare, MoreVertical, Navigation, Truck } from "lucide-react";
 import { useEffect, useState } from "react";
 import { authService } from "@/lib/fleetopsx/services";
 import { hardLogout } from "@/lib/fleetopsx/session";
@@ -25,6 +25,10 @@ const FO_NAV: FoNavItem[] = [
   { label: "Notifications", to: "/workspace/app/notifications", icon: Bell },
   // Chat lives with the dispatch it is about — one thread per trip.
   { label: "Messages", to: "/workspace/app/messages", icon: MessageSquare },
+  // THE DIESEL DRAW (17 Nov 2026). The fleet desk could raise one, but this
+  // sidebar never carried the door — the page existed only for whoever typed
+  // its address, so "Fleet Operations cannot request diesel" was literally true.
+  { label: "Internal Request", to: "/workspace/app/fuel-request", icon: Fuel },
 ];
 
 function isPathActive(pathname: string, to: string) {

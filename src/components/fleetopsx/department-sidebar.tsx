@@ -1,6 +1,7 @@
 import { Link, useRouterState } from "@tanstack/react-router";
 import {
   Bell,
+  Droplets,
   History,
   LayoutGrid,
   List,
@@ -60,6 +61,16 @@ type DepartmentNavItem = {
   label: string;
   to: string;
   icon: typeof Users;
+  /**
+   * The notification modules whose waiting work THIS item opens.
+   *
+   * A department is one desk under several spellings — the Engineering seat is
+   * `Engineering`, the alert says "Head of Engineering" — so the number must be
+   * the department's queue (the server's family-matched module count), never a
+   * count of rows that spell this login's role exactly. Without this the rail
+   * carried no number at all while the queue on the page behind it was full.
+   */
+  modules?: string[];
 };
 
 type DepartmentPortal = {
@@ -90,7 +101,7 @@ const DEPARTMENTS: Record<DepartmentKey, DepartmentPortal> = {
     title: "HR and Personnel Portal",
     subtitle: "Manage staff records and important documents",
     items: [
-      { label: "Staff Record", to: "/workspace/app/hr", icon: Users },
+      { label: "Staff Record", to: "/workspace/app/hr", icon: Users, modules: ["HR & Personnel"] },
       { label: "Notifications", to: "/workspace/app/notifications", icon: Bell },
     ],
   },
@@ -102,7 +113,7 @@ const DEPARTMENTS: Record<DepartmentKey, DepartmentPortal> = {
     title: "Parts & Inventory Portal",
     subtitle: "Inbound stock, handoff queue and shelf variances",
     items: [
-      { label: "Inventory Desk", to: "/workspace/app/inventory-desk", icon: PackageCheck },
+      { label: "Inventory Desk", to: "/workspace/app/inventory-desk", icon: PackageCheck, modules: ["Inventory"] },
       { label: "Parts & Store", to: "/workspace/app/parts", icon: Package },
       { label: "Notifications", to: "/workspace/app/notifications", icon: Bell },
       { label: "Messages", to: "/workspace/app/messages", icon: MessageSquare },
@@ -113,11 +124,16 @@ const DEPARTMENTS: Record<DepartmentKey, DepartmentPortal> = {
     // is the role key the API checks, not what the department is called on
     // screen — two names for one desk is how the workshop and its head got
     // confused.
-    heading: "MAINTENANCE",
-    title: "Maintenance Portal",
+    heading: "HEAD OF ENGINEERING",
+    title: "Head of Engineering Portal",
     subtitle: "Requests, maintenance queues and the fleet report — one page",
     items: [
-      { label: "Maintenance", to: "/workspace/app/engineering-requests", icon: LayoutGrid },
+      {
+        label: "Head of Engineering",
+        to: "/workspace/app/engineering-requests",
+        icon: LayoutGrid,
+        modules: ["Engineering"],
+      },
       { label: "Truck Availability", to: "/workspace/app/truck-availability", icon: Truck },
       { label: "Notifications", to: "/workspace/app/notifications", icon: Bell },
       { label: "Messages", to: "/workspace/app/messages", icon: MessageSquare },
@@ -137,7 +153,7 @@ const DEPARTMENTS: Record<DepartmentKey, DepartmentPortal> = {
     title: "Accounts Portal",
     subtitle: "Capture and manage costs disbursal",
     items: [
-      { label: "Dispatch Disbursal", to: "/workspace/app/disbursal", icon: Wallet },
+      { label: "Dispatch Disbursal", to: "/workspace/app/disbursal", icon: Wallet, modules: ["Accounts"] },
       { label: "Notifications", to: "/workspace/app/notifications", icon: Bell },
     ],
   },
@@ -164,7 +180,15 @@ const DEPARTMENTS: Record<DepartmentKey, DepartmentPortal> = {
     subtitle:
       "Requisitions from every department, purchase receipts and the vendor paper trail.",
     items: [
-      { label: "Procurement Desk", to: "/workspace/app/procurement", icon: PackageSearch },
+      {
+        label: "Procurement Desk",
+        to: "/workspace/app/procurement",
+        icon: PackageSearch,
+        // Buying work is filed under the Inventory module (out-of-stock asks,
+        // restock orders) — the desk's queue, counted by department not by
+        // spelling.
+        modules: ["Inventory"],
+      },
       // The desk own shelf book: unit price and cost on every line, typed
       // here on a new line and editable on the ones already there. The store
       // works the same rows on its own page, without money on it.
@@ -188,10 +212,18 @@ const DEPARTMENTS: Record<DepartmentKey, DepartmentPortal> = {
       // The store pages' addresses come from [store-routes.ts] — the one
       // registry the nav, the role landings and the unit check share. Labels
       // in the rail's approved order: the request queue first, then the shelf.
-      { label: "Parts Request", to: STORE_PARTS_REQUEST, icon: List },
+      { label: "Parts Request", to: STORE_PARTS_REQUEST, icon: List, modules: ["Inventory"] },
       { label: "Store Inventory", to: STORE_HOME, icon: Package },
       { label: "Procurement Request", to: STORE_PROCUREMENT, icon: ListTree },
       { label: "Issue History", to: STORE_ISSUE_HISTORY, icon: History },
+      // Diesel, gas and oils are the store's other ask — the TM authorizes
+      // those, not the Head of Engineering (only repairs go to him).
+      {
+        label: "Fuel & Oil Request",
+        to: "/workspace/app/fuel-request",
+        icon: Droplets,
+        modules: ["Fuel & Lubricant"],
+      },
       { label: "Notifications", to: "/workspace/app/notifications", icon: Bell },
       // The store's own inbox. Every other desk keeps Messages in its rail; the
       // store had none, so a store officer could never read (or print) the
@@ -203,6 +235,30 @@ const DEPARTMENTS: Record<DepartmentKey, DepartmentPortal> = {
 
 export function departmentPortal(key: DepartmentKey) {
   return DEPARTMENTS[key];
+}
+
+/**
+ * The same shell, named for the seat reading it.
+ *
+ * Engineering's portal is shared by the workshop, the Engineering Manager and
+ * the Head of Engineering. Only the Head's seat is called "Head of Engineering";
+ * a maintainer opening the same page reads "Maintenance", which is whose
+ * department it is.
+ */
+export function departmentPortalFor(key: DepartmentKey, roles: string[]) {
+  const portal = DEPARTMENTS[key];
+  if (key !== "engineering") return portal;
+  if (roles.some((r) => /^head of engineering$/i.test(String(r).trim()))) return portal;
+  return {
+    ...portal,
+    heading: "MAINTENANCE",
+    title: "Maintenance Portal",
+    items: portal.items.map((item) =>
+      item.to === "/workspace/app/engineering-requests"
+        ? { ...item, label: "Maintenance" }
+        : item,
+    ),
+  };
 }
 
 /** The roles that ARE this department. Spellings are the ones the API issues. */
@@ -280,8 +336,21 @@ export function shouldUseAccountsShell(roles: string[]) {
 }
 
 function useBadges() {
-  const { unreadNotifications, unreadMessages } = useLiveBadges();
-  return { unreadNotifications, unreadMessages };
+  const { unreadNotifications, unreadMessages, moduleUnread } = useLiveBadges();
+  return { unreadNotifications, unreadMessages, moduleUnread };
+}
+
+/**
+ * How much of THIS department's work is waiting, from the server's own
+ * per-module split (already family-matched: an alert addressed to
+ * "Head of Engineering" counts for the Engineering seat, a "Procurement" row
+ * for the buying desk). Zero when the item opens no queue of its own.
+ */
+function departmentBadge(
+  item: DepartmentNavItem,
+  moduleUnread: Record<string, number>,
+) {
+  return (item.modules ?? []).reduce((n, m) => n + (moduleUnread[m] ?? 0), 0);
 }
 
 export function DepartmentSidebar({
@@ -293,14 +362,14 @@ export function DepartmentSidebar({
   collapsed: boolean;
   onToggle: () => void;
 }) {
-  const portal = DEPARTMENTS[department];
+  const portal = departmentPortalFor(department, authService.getRoles());
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const navItems = portal.items;
   const itemTos = navItems.map((i) => i.to);
   const { tenantName, tenantLogo } = RootRoute.useRouteContext();
   const [showLogout, setShowLogout] = useState(false);
   const [mounted, setMounted] = useState(false);
-  const { unreadNotifications, unreadMessages } = useBadges();
+  const { unreadNotifications, unreadMessages, moduleUnread } = useBadges();
 
   useEffect(() => {
     setMounted(true);
@@ -363,7 +432,7 @@ export function DepartmentSidebar({
                 ? unreadMessages
                 : isNotifications
                   ? unreadNotifications
-                  : 0;
+                  : departmentBadge(item, moduleUnread);
               return (
                 <Link
                   key={item.to}
@@ -385,11 +454,11 @@ export function DepartmentSidebar({
                       {badgeCount > 0 && (
                         <span
                           className={cn(
-                            "grid size-5 shrink-0 place-items-center rounded-[10px] text-[12px] tracking-[0.4px]",
+                            "grid h-5 min-w-5 shrink-0 place-items-center rounded-[10px] px-1 text-[12px] tracking-[0.4px]",
                             active ? "bg-white text-[#ED351D]" : "bg-[#ED351D] text-white",
                           )}
                         >
-                          {badgeCount > 9 ? "9+" : badgeCount}
+                          {badgeCount}
                         </span>
                       )}
                     </>
@@ -459,7 +528,7 @@ export function DepartmentSidebar({
  * of the department here. Inbox items stay out — they are not a module.
  */
 export function DepartmentTabs({ department }: { department: DepartmentKey }) {
-  const portal = DEPARTMENTS[department];
+  const portal = departmentPortalFor(department, authService.getRoles());
   const pathname = useRouterState({ select: (s) => s.location.pathname });
   const modules = portal.items.filter(
     (item) => !item.to.includes("/notifications") && !item.to.includes("/messages"),
@@ -537,9 +606,9 @@ export function DepartmentTabStrip({
 }
 
 export function DepartmentMobileNav({ department }: { department: DepartmentKey }) {
-  const portal = DEPARTMENTS[department];
+  const portal = departmentPortalFor(department, authService.getRoles());
   const pathname = useRouterState({ select: (s) => s.location.pathname });
-  const { unreadNotifications, unreadMessages } = useBadges();
+  const { unreadNotifications, unreadMessages, moduleUnread } = useBadges();
   const portalItemsTos = portal.items.map((i) => i.to);
 
   return (
@@ -549,7 +618,11 @@ export function DepartmentMobileNav({ department }: { department: DepartmentKey 
         const Icon = item.icon;
         const isMessages = item.to.includes("messages");
         const isNotifications = item.to.includes("notifications");
-        const badgeCount = isMessages ? unreadMessages : isNotifications ? unreadNotifications : 0;
+        const badgeCount = isMessages
+          ? unreadMessages
+          : isNotifications
+            ? unreadNotifications
+            : departmentBadge(item, moduleUnread);
         const shortLabel = item.label === "Notifications" ? "Notification" : item.label;
         return (
           <Link
@@ -564,8 +637,8 @@ export function DepartmentMobileNav({ department }: { department: DepartmentKey 
             <span className="relative">
               <Icon className="size-[22px]" strokeWidth={1.5} />
               {badgeCount > 0 && (
-                <span className="absolute -right-3 -top-1 grid size-4 place-items-center rounded-[10px] bg-[#ED351D] text-[10px] font-medium text-white">
-                  {badgeCount > 9 ? "9+" : badgeCount}
+                <span className="absolute -right-3 -top-1 grid h-4 min-w-4 place-items-center rounded-[10px] bg-[#ED351D] px-0.5 text-[10px] font-medium text-white">
+                  {badgeCount}
                 </span>
               )}
             </span>

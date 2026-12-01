@@ -52,7 +52,13 @@ export const Route = createFileRoute("/workspace/app/parts")({
     const allowed = [
       "Parts & Store",
       "Parts and Store",
+      // The STOREHOUSE's own spellings: its rail lists this board as "Parts &
+      // Store", so the head of inventory and the floor attendant must be able
+      // to open it — only the bare "Inventory" key was named here.
       "Inventory",
+      "Inventory Manager",
+      "Head of Inventory",
+      "Store Floor Attendant",
       // PROCUREMENT is the buying desk of the same loop (PRD §5: when the shelf
       // cannot cover an approved request, it escalates here and buys the restock
       // that fills it back) — so it sits in the store portal, never in the
@@ -303,7 +309,13 @@ function PartsAndStore() {
     const allowed = [
       "Parts & Store",
       "Parts and Store",
+      // The STOREHOUSE's own spellings: its rail lists this board as "Parts &
+      // Store", so the head of inventory and the floor attendant must be able
+      // to open it — only the bare "Inventory" key was named here.
       "Inventory",
+      "Inventory Manager",
+      "Head of Inventory",
+      "Store Floor Attendant",
       // PROCUREMENT is the buying desk of the same loop (PRD §5: when the shelf
       // cannot cover an approved request, it escalates here and buys the restock
       // that fills it back) — so it sits in the store portal, never in the
@@ -622,9 +634,18 @@ function PartsAndStore() {
     supplier: "",
   });
 
+  /**
+   * A BUY IS QUOTED AT TODAY'S PRICE (18 Nov 2026). The line carries the blended
+   * cost it is worth and the price its last delivery actually cost; the form
+   * opens on the LAST PURCHASE, so the buyer is not budgeting off an average of
+   * everything ever bought.
+   *
+   * A line that has never been priced opens EMPTY: a suggestion that submits
+   * itself is a price nobody quoted, and it would land in the market column.
+   */
   const emptyPurchaseDraft = (item: InventoryItem) => ({
     qty: "",
-    unitPrice: String(item.unitCost || ""),
+    unitPrice: String(item.lastPurchasePrice || ""),
     vendor: item.supplier || "",
     reference: "",
     note: "",
@@ -640,7 +661,9 @@ function PartsAndStore() {
     try {
       const updated = await inventoryService.purchase(purchasing.id, {
         qty,
-        unitPrice: Number(purchaseDraft.unitPrice) || purchasing.unitCost,
+        // What the buyer typed, and nothing else: an empty price means "log the
+        // units, no market price", which is the server's own rule.
+        unitPrice: Number(purchaseDraft.unitPrice) || 0,
         vendor: (purchaseDraft.vendor ?? "").trim(),
         reference: (purchaseDraft.reference ?? "").trim(),
         note: (purchaseDraft.note ?? "").trim(),

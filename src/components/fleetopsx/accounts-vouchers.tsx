@@ -9,6 +9,7 @@ import {
   COST_COLUMNS,
   COST_PAIRS,
   COST_SUBTITLE_ACCOUNTS,
+  accountsPayable,
   costTotalExcludingLubricant as costTotal,
   dayLabel,
   driverOf,
@@ -20,6 +21,7 @@ import {
   voucherRef,
   type CostSheet,
 } from "@/lib/fleetopsx/direct-costs";
+import { printVoucher } from "@/lib/fleetopsx/voucher-print";
 import type { Trip } from "@/lib/fleetopsx/types";
 import { cn } from "@/lib/utils";
 
@@ -75,6 +77,24 @@ export function AccountsVouchers() {
     [trips],
   );
 
+  /**
+   * WHAT THIS REGISTER DOES NOT COUNT (18 Nov 2026).
+   *
+   * A voucher exists once the money has left, so this page is right to list only
+   * paid dispatches — but it printed a total under the same "committed" label as
+   * the disbursal board, which counts the ones still to pay. Two screens, two
+   * figures, no explanation. The complement is computed here so the gap is
+   * printed on the page: paid + unpaid = the ledger's committed figure.
+   */
+  const unpaid = useMemo(
+    () => trips.filter((trip) => accountsPayable(trip) && !isDisbursed(sheetOf(trip))),
+    [trips],
+  );
+  const unpaidTotal = useMemo(
+    () => unpaid.reduce((sum, trip) => sum + costTotal(sheetOf(trip)), 0),
+    [unpaid],
+  );
+
   const rows = useMemo(() => {
     const q = query.trim().toLowerCase();
     const matched = issued.filter((trip) => {
@@ -121,7 +141,23 @@ export function AccountsVouchers() {
 
       {/* Accounts must not see the diesel cost: no Diesel & Gas card here,
           and every total below works from the fuel-excluded sum. */}
-      <DirectCostBanner subtitle={COST_SUBTITLE_ACCOUNTS} sheets={issued.map(sheetOf)} hideLubricant />
+      <DirectCostBanner
+        subtitle={`${COST_SUBTITLE_ACCOUNTS} Paid vouchers only — ${issued.length} certificates. What is cleared but not yet paid is named below.`}
+        totalLabel="Total committed on paid vouchers"
+        sheets={issued.map(sheetOf)}
+        hideLubricant
+      />
+
+      {/* The other half of the ledger, named where the gap would otherwise read
+          as a mistake: this figure plus the note is the board's committed total. */}
+      {unpaid.length > 0 ? (
+        <p className="-mt-2 text-[12.5px] text-[#5C6470]">
+          <span className="font-semibold text-[#1B2432]">{money(unpaidTotal)}</span> across{" "}
+          {unpaid.length} {unpaid.length === 1 ? "dispatch is" : "dispatches are"} cleared and not yet paid
+          — {money(unpaidTotal + issued.reduce((sum, trip) => sum + costTotal(sheetOf(trip)), 0))} committed
+          in all. Those rows sit on the Direct Cost Disbursal board.
+        </p>
+      ) : null}
 
       <div className="flex flex-col gap-4 rounded-[10px] border border-[#E2E5E9] bg-white p-5 shadow-[0px_4px_16px_rgba(12,12,13,0.05)]">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -348,9 +384,34 @@ export function VoucherPreviewModal({ trip, onClose }: { trip: Trip; onClose: ()
         <div className="flex flex-wrap items-start justify-between gap-3">
           <h3 className="text-[20px] font-semibold text-[#1B2432]">Voucher Preview</h3>
           <div className="flex items-center gap-2">
+            {/* THE TWO-PART A4 VOUCHER, not the page: see lib/fleetopsx/voucher-print. */}
             <button
               type="button"
-              onClick={() => window.print()}
+              onClick={() =>
+                void printVoucher({
+                  ref: voucherRef(trip),
+                  dest: trip.dropoff || "—",
+                  truck: truckDetails(trip),
+                  driver: driverOf(trip),
+                  items: COST_PAIRS.flat().map((item) => [
+                    item.label,
+                    Number((sheet as Record<string, unknown>)[item.key] ?? 0),
+                  ] as [string, number]),
+                  total: money(costTotal(sheet)),
+                  pay: [
+                    ["Payment Method", received?.paymentMethod],
+                    ["Payment/Bank Ref. No.", received?.bankRef],
+                    ["Disbursing Officer", received?.officer],
+                    ["Disbursement Status", received?.status],
+                  ],
+                  by: received?.by
+                    ? received.by + (received.at ? ` · ${dayLabel(received.at)}` : "")
+                    : "",
+                  partner: trip.customer || "",
+                  customer: trip.customerConsignee || "",
+                  driverName: trip.driverName || "",
+                })
+              }
               className="flex h-9 items-center gap-2 rounded-[4px] border border-[#E2E5E9] px-3 text-[12.5px] font-medium text-[#1B2432] hover:bg-[#F1F2F4]"
             >
               <Printer className="size-4" />

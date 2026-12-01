@@ -232,6 +232,10 @@ export function mapTrip(t: Record<string, unknown>): Trip {
     status,
     createdAt: t.createdAt ? String(t.createdAt) : undefined,
     dispatchedAt: t.dispatchedAt ? String(t.dispatchedAt) : null,
+    // The clock the TM reads: when Fleet Ops sent it to him, not when the row
+    // was first typed. Older rows fall back to createdAt where the column was
+    // never stamped.
+    tmRequestedAt: t.tmRequestedAt ? String(t.tmRequestedAt) : null,
     approvedAt: t.approvedAt ? String(t.approvedAt) : null,
     assignedAt: t.assignedAt ? String(t.assignedAt) : null,
     updatedAt: t.updatedAt ? String(t.updatedAt) : null,
@@ -425,6 +429,12 @@ export function mapWorkOrder(w: Record<string, unknown>): WorkOrder {
     // Preserved verbatim (an ISO stamp or a YYYY-MM-DD date) — the oversight
     // board parses it, so trimming it here would lose the promised day.
     estimatedReadyAt: String(w.estimatedReadyAt ?? ""),
+    odometer: w.odometer === null || w.odometer === undefined ? undefined : Number(w.odometer),
+    diagnosis: String(w.diagnosis ?? ""),
+    actionTaken: String(w.actionTaken ?? ""),
+    qaSignedOff: w.qaSignedOff === true,
+    qaBy: String(w.qaBy ?? ""),
+    qaAt: String(w.qaAt ?? ""),
   };
 }
 
@@ -736,6 +746,11 @@ export function mapInventoryItem(i: Record<string, unknown>): InventoryItem {
     stock: Number(i.stock ?? 0),
     reorderLevel: Number(i.reorderLevel ?? 0),
     unitCost: Number(i.unitCost ?? 0),
+    // The two prices the shelf now carries (18 Nov 2026). They travel on the
+    // payload for cost-visible seats only, and this mapper is the door every
+    // screen reads through — it used to drop both, so no board could show them.
+    currentWac: Number(i.currentWac ?? 0),
+    lastPurchasePrice: Number(i.lastPurchasePrice ?? 0),
     location: String(i.location ?? "Main Store"),
     supplier: String(i.supplier ?? ""),
     vehicleCompatibility: String(i.vehicleCompatibility ?? ""),
@@ -770,6 +785,7 @@ export function mapInventoryRequisition(r: Record<string, unknown>): InventoryRe
     mechanic: String(r.mechanic ?? ""),
     part: String(r.part ?? ""),
     itemId: String(r.itemId ?? ""),
+    itemSku: r.itemSku == null ? null : String(r.itemSku),
     quantity: Number(r.quantity ?? 0),
     unitCost: Number(r.unitCost ?? 0),
     reason: String(r.reason ?? ""),
@@ -779,6 +795,8 @@ export function mapInventoryRequisition(r: Record<string, unknown>): InventoryRe
     targetType: String(r.targetType ?? ""),
     reviewedBy: String(r.reviewedBy ?? ""),
     reviewedAt: r.reviewedAt ? String(r.reviewedAt) : null,
+    tmApprovedBy: String(r.tmApprovedBy ?? ""),
+    tmApprovedAt: r.tmApprovedAt ? String(r.tmApprovedAt) : null,
     status: (r.status as InventoryRequisition["status"]) || "Pending",
     date: String(r.date ?? r.createdAt ?? ""),
     handoffAt: r.handoffAt ? String(r.handoffAt) : null,
@@ -786,6 +804,14 @@ export function mapInventoryRequisition(r: Record<string, unknown>): InventoryRe
     signature: r.signature ? String(r.signature) : null,
     releasedQty: r.releasedQty == null ? null : Number(r.releasedQty),
     releasedValue: r.releasedValue == null ? null : Number(r.releasedValue),
+    returnedQty: Number(r.returnedQty ?? 0),
+    returnedValue: Number(r.returnedValue ?? 0),
+    returnedBy: r.returnedBy ? String(r.returnedBy) : null,
+    returnedAt: r.returnedAt ? String(r.returnedAt) : null,
+    // Stamped by the API from the truck register, so a card never has to look
+    // the cap up itself — and stays right when the register changes.
+    capNumber: r.capNumber == null ? null : String(r.capNumber),
+    truckLabel: r.truckLabel == null ? "" : String(r.truckLabel),
   };
 }
 
@@ -937,6 +963,10 @@ export function mapFuelRequest(f: Record<string, unknown>): FuelRequest {
     requestedFor: f.requestedFor == null ? null : String(f.requestedFor),
     purpose: f.purpose == null ? null : String(f.purpose),
     plateNumber: f.plateNumber == null ? null : String(f.plateNumber),
+    capNumber: f.capNumber == null ? null : String(f.capNumber),
+    truckLabel: f.truckLabel == null ? null : String(f.truckLabel),
+    seenBy: f.seenBy == null ? null : String(f.seenBy),
+    seenAt: f.seenAt == null ? null : String(f.seenAt),
     note: f.note == null ? null : String(f.note),
     targetType: f.targetType == null ? null : String(f.targetType),
     reviewedBy: (f as any).reviewedBy == null ? null : String((f as any).reviewedBy),
@@ -962,6 +992,12 @@ export function mapFuelRequest(f: Record<string, unknown>): FuelRequest {
     declinedAt: f.declinedAt == null ? null : String(f.declinedAt),
     declineReason: f.declineReason == null ? null : String(f.declineReason),
     paymentStatus: String(f.paymentStatus ?? "Unpaid"),
+    // WHO RAISED IT SURVIVES THE MAPPING (20 Nov 2026). The desk API marks a
+    // partner's own draw with `raisedByPartner` and uses it to route the row to
+    // the Transport Manager; this mapper dropped the flag, so every partner
+    // draw read as an Engineering one — "Awaiting HOE review", no Authorize
+    // button — while the API had already told the screen it was the TM's.
+    raisedByPartner: Boolean(f.raisedByPartner),
     updatedAt: String(f.updatedAt ?? ""),
   };
 }
@@ -1022,11 +1058,17 @@ export type FuelDesk = {
   waiting: FuelRequest[];
   /** Authorized — cleared to draw, not yet dispensed. */
   cleared: FuelRequest[];
+  /** HOE validated — still waiting on the Transport Manager's word. */
+  awaitingTm: FuelRequest[];
+  /** Internal draws still with the Head of Engineering — not the desk's work. */
+  withEngineering: FuelRequest[];
   today: FuelRequest[];
   recent: FuelRequest[];
   counts: {
     waiting: number;
     cleared: number;
+    withEngineering: number;
+    awaitingTm: number;
     dispensedToday: number;
     litresToday: number;
     salesToday: number;
@@ -1045,6 +1087,8 @@ export async function liveListFuelDesk(): Promise<FuelDesk> {
   const raw = (await api.get("/fuel-requests/desk")) as {
     waiting?: Record<string, unknown>[];
     cleared?: Record<string, unknown>[];
+    awaitingTm?: Record<string, unknown>[];
+    withEngineering?: Record<string, unknown>[];
     today?: Record<string, unknown>[];
     recent?: Record<string, unknown>[];
     counts?: FuelDesk["counts"];
@@ -1057,11 +1101,15 @@ export async function liveListFuelDesk(): Promise<FuelDesk> {
   return {
     waiting: rows(raw.waiting),
     cleared: rows(raw.cleared),
+    awaitingTm: rows(raw.awaitingTm),
+    withEngineering: rows(raw.withEngineering),
     today: rows(raw.today),
     recent: rows(raw.recent),
     counts: raw.counts ?? {
       waiting: 0,
       cleared: 0,
+      withEngineering: 0,
+      awaitingTm: 0,
       dispensedToday: 0,
       litresToday: 0,
       salesToday: 0,
@@ -1074,10 +1122,11 @@ export async function liveListFuelDesk(): Promise<FuelDesk> {
 }
 
 /**
- * Pour a desk request: the ONE call that moves the tank. The price per litre
- * is the Transport Manager's, read server-side and snapshotted onto the row;
- * a Requested row is authorized on the way through (stamped, not skipped).
- * Optional quantity covers a part-draw; payment rides along for walk-in sales.
+ * Pour a desk request: the ONE call that moves the tank. The applied price per
+ * litre is the tank's BLEND (weighted average of what went in), read
+ * server-side and snapshotted onto the row — no client sends a price, and the
+ * body below deliberately has no field for one. Optional quantity covers a
+ * part-draw; payment rides along for walk-in sales.
  */
 export async function liveDispenseFuelRequest(
   id: string,
@@ -1142,8 +1191,14 @@ export async function liveListPartnerCompanies(): Promise<PartnerCompany[]> {
 export async function liveListNotifications(opts?: {
   softAuth?: boolean;
 }): Promise<Notification[]> {
+  // The bell, the badge poller and the notifications page each read this list;
+  // without a cap the route returned every notification ever raised — 3.9 MB on
+  // the dashboard's first paint. The newest 200 is what those screens show.
   return asList(
-    await api.get("/notifications", opts?.softAuth ? { softAuth: true } : undefined),
+    await api.get(
+      "/notifications?limit=200",
+      opts?.softAuth ? { softAuth: true } : undefined,
+    ),
   ).map(mapNotification);
 }
 export async function liveMarkAllNotificationsRead(): Promise<void> {

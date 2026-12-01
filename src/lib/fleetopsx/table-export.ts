@@ -95,6 +95,10 @@ function isStrippedControl(el: Element): boolean {
   if (!(el instanceof HTMLElement)) return false;
   if (el.hasAttribute("data-export-remove")) return true;
   if (el.hasAttribute("data-pagination")) return true;
+  // A sort button inside a <th> is a COLUMN LABEL, not a control. Stripping it
+  // left every exported sortable table with blank header cells — the sheet the
+  // desk prints then named no column at all.
+  if (el.closest("th")) return false;
   if (el.closest("[role='menu'], [data-pagination], .row-action-menu")) return true;
   if (el.tagName !== "BUTTON") return false;
   const text = (el.textContent ?? "").trim();

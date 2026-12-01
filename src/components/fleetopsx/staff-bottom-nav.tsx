@@ -11,10 +11,9 @@ export function StaffBottomNav() {
   useEffect(() => {
     let cancelled = false;
     void notificationService.getUnreadCount().then((count) => {
-      if (!cancelled) setUnreadCount(count);
-    }).catch(() => {
-      if (!cancelled) setUnreadCount(0);
-    });
+      // null = the poll failed; leave the last badge alone.
+      if (!cancelled && count !== null) setUnreadCount(count);
+    }).catch(() => {});
     return () => {
       cancelled = true;
     };

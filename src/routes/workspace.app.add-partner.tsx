@@ -1,3 +1,4 @@
+import { REQUEST_AUTHORIZE_ROLES } from "@/lib/fleetopsx/engineering-helpers";
 import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
 import { ChevronDown, Copy, Download, Mail, MoreVertical, Upload, X } from "lucide-react";
 import { useState, useRef, useEffect } from "react";
@@ -16,7 +17,7 @@ export const Route = createFileRoute("/workspace/app/add-partner")({
   // accepts, instead of failing at Save with a 403.
   beforeLoad: () => {
     if (typeof window === "undefined") return;
-    const allowed = ["Transport Manager", "Platform Admin"];
+    const allowed = REQUEST_AUTHORIZE_ROLES;
     if (!authService.getRoles().some((r: any) => allowed.includes(r))) {
       throw redirect({ to: "/workspace/app/unauthorized" });
     }

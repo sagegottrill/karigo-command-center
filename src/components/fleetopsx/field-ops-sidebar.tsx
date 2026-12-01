@@ -2,6 +2,7 @@ import { Link, useRouterState } from "@tanstack/react-router";
 import {
   Bell,
   ClipboardList,
+  Fuel,
   LogOut,
   MessageSquare,
   MoreVertical,
@@ -31,6 +32,8 @@ export const FIELD_OPS_NAV: FieldOpsNavItem[] = [
   { label: "Fleet Registry", to: "/workspace/app/fleet-registry", icon: Truck },
   { label: "Returning Fleet", to: "/workspace/app/field-returning", icon: Wrench },
   { label: "Report History", to: "/workspace/app/field-reports", icon: ClipboardList },
+  // The field seat fuels the trucks it inspects — same draw, same TM gate.
+  { label: "Internal Request", to: "/workspace/app/fuel-request", icon: Fuel },
   { label: "Notifications", to: "/workspace/app/lubricant-notifications", icon: Bell },
   { label: "Messages", to: "/workspace/app/messages", icon: MessageSquare },
 ];

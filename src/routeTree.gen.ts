@@ -20,6 +20,7 @@ import { Route as WorkspaceAppRouteImport } from './routes/workspace.app'
 import { Route as WorkspaceCustomerPortalRouteImport } from './routes/workspace.customer-portal'
 import { Route as WorkspaceForgotPasswordRouteImport } from './routes/workspace.forgot-password'
 import { Route as WorkspaceLoginRouteImport } from './routes/workspace.login'
+import { Route as WorkspaceWallRouteImport } from './routes/workspace.wall'
 import { Route as WorkspaceAppIndexRouteImport } from './routes/workspace.app.index'
 import { Route as WorkspaceAppAccountsRouteImport } from './routes/workspace.app.accounts'
 import { Route as WorkspaceAppActiveDispatchRouteImport } from './routes/workspace.app.active-dispatch'
@@ -71,14 +72,17 @@ import { Route as WorkspaceAppActiveDispatchDispatchIdRouteImport } from './rout
 import { Route as WorkspaceAppProcurementIndexRouteImport } from './routes/workspace.app.procurement.index'
 import { Route as WorkspaceAppProcurementInventoryRouteImport } from './routes/workspace.app.procurement.inventory'
 import { Route as WorkspaceAppStoreIndexRouteImport } from './routes/workspace.app.store.index'
+import { Route as WorkspaceAppStoreInventoryRouteImport } from './routes/workspace.app.store.inventory'
 import { Route as WorkspaceAppStoreIssueHistoryRouteImport } from './routes/workspace.app.store.issue-history'
 import { Route as WorkspaceAppStorePartsRequestRouteImport } from './routes/workspace.app.store.parts-request'
 import { Route as WorkspaceAppStoreProcurementRouteImport } from './routes/workspace.app.store.procurement'
 import { Route as WorkspaceCustomerPortalAuthRequestIdRouteImport } from './routes/workspace.customer-portal._auth.$requestId'
 import { Route as WorkspaceCustomerPortalAuthDashboardRouteImport } from './routes/workspace.customer-portal._auth.dashboard'
+import { Route as WorkspaceCustomerPortalAuthFuelRouteImport } from './routes/workspace.customer-portal._auth.fuel'
 import { Route as WorkspaceCustomerPortalAuthLoadingSiteRouteImport } from './routes/workspace.customer-portal._auth.loading-site'
 import { Route as WorkspaceCustomerPortalAuthNotificationsRouteImport } from './routes/workspace.customer-portal._auth.notifications'
 import { Route as WorkspaceCustomerPortalAuthRequestRouteImport } from './routes/workspace.customer-portal._auth.request'
+import { Route as WorkspaceCustomerPortalAuthStoreRouteImport } from './routes/workspace.customer-portal._auth.store'
 
 const IndexRoute = IndexRouteImport.update({
   id: '/',
@@ -133,6 +137,11 @@ const WorkspaceForgotPasswordRoute = WorkspaceForgotPasswordRouteImport.update({
 const WorkspaceLoginRoute = WorkspaceLoginRouteImport.update({
   id: '/login',
   path: '/login',
+  getParentRoute: () => WorkspaceRoute,
+} as any)
+const WorkspaceWallRoute = WorkspaceWallRouteImport.update({
+  id: '/wall',
+  path: '/wall',
   getParentRoute: () => WorkspaceRoute,
 } as any)
 const WorkspaceAppIndexRoute = WorkspaceAppIndexRouteImport.update({
@@ -418,6 +427,12 @@ const WorkspaceAppStoreIndexRoute = WorkspaceAppStoreIndexRouteImport.update({
   path: '/store/',
   getParentRoute: () => WorkspaceAppRoute,
 } as any)
+const WorkspaceAppStoreInventoryRoute =
+  WorkspaceAppStoreInventoryRouteImport.update({
+    id: '/store/inventory',
+    path: '/store/inventory',
+    getParentRoute: () => WorkspaceAppRoute,
+  } as any)
 const WorkspaceAppStoreIssueHistoryRoute =
   WorkspaceAppStoreIssueHistoryRouteImport.update({
     id: '/store/issue-history',
@@ -448,6 +463,12 @@ const WorkspaceCustomerPortalAuthDashboardRoute =
     path: '/dashboard',
     getParentRoute: () => WorkspaceCustomerPortalAuthRoute,
   } as any)
+const WorkspaceCustomerPortalAuthFuelRoute =
+  WorkspaceCustomerPortalAuthFuelRouteImport.update({
+    id: '/fuel',
+    path: '/fuel',
+    getParentRoute: () => WorkspaceCustomerPortalAuthRoute,
+  } as any)
 const WorkspaceCustomerPortalAuthLoadingSiteRoute =
   WorkspaceCustomerPortalAuthLoadingSiteRouteImport.update({
     id: '/loading-site',
@@ -466,6 +487,12 @@ const WorkspaceCustomerPortalAuthRequestRoute =
     path: '/request',
     getParentRoute: () => WorkspaceCustomerPortalAuthRoute,
   } as any)
+const WorkspaceCustomerPortalAuthStoreRoute =
+  WorkspaceCustomerPortalAuthStoreRouteImport.update({
+    id: '/store',
+    path: '/store',
+    getParentRoute: () => WorkspaceCustomerPortalAuthRoute,
+  } as any)
 
 export interface FileRoutesByFullPath {
   '/': typeof IndexRoute
@@ -478,6 +505,7 @@ export interface FileRoutesByFullPath {
   '/workspace/customer-portal': typeof WorkspaceCustomerPortalRouteWithChildren
   '/workspace/forgot-password': typeof WorkspaceForgotPasswordRoute
   '/workspace/login': typeof WorkspaceLoginRoute
+  '/workspace/wall': typeof WorkspaceWallRoute
   '/superadmin/': typeof SuperadminIndexRoute
   '/workspace/app/accounts': typeof WorkspaceAppAccountsRoute
   '/workspace/app/active-dispatch': typeof WorkspaceAppActiveDispatchRouteWithChildren
@@ -526,14 +554,17 @@ export interface FileRoutesByFullPath {
   '/workspace/customer-portal/': typeof WorkspaceCustomerPortalIndexRoute
   '/workspace/app/active-dispatch/$dispatchId': typeof WorkspaceAppActiveDispatchDispatchIdRoute
   '/workspace/app/procurement/inventory': typeof WorkspaceAppProcurementInventoryRoute
+  '/workspace/app/store/inventory': typeof WorkspaceAppStoreInventoryRoute
   '/workspace/app/store/issue-history': typeof WorkspaceAppStoreIssueHistoryRoute
   '/workspace/app/store/parts-request': typeof WorkspaceAppStorePartsRequestRoute
   '/workspace/app/store/procurement': typeof WorkspaceAppStoreProcurementRoute
   '/workspace/customer-portal/$requestId': typeof WorkspaceCustomerPortalAuthRequestIdRoute
   '/workspace/customer-portal/dashboard': typeof WorkspaceCustomerPortalAuthDashboardRoute
+  '/workspace/customer-portal/fuel': typeof WorkspaceCustomerPortalAuthFuelRoute
   '/workspace/customer-portal/loading-site': typeof WorkspaceCustomerPortalAuthLoadingSiteRoute
   '/workspace/customer-portal/notifications': typeof WorkspaceCustomerPortalAuthNotificationsRoute
   '/workspace/customer-portal/request': typeof WorkspaceCustomerPortalAuthRequestRoute
+  '/workspace/customer-portal/store': typeof WorkspaceCustomerPortalAuthStoreRoute
   '/workspace/app/active-dispatch/': typeof WorkspaceAppActiveDispatchIndexRoute
   '/workspace/app/procurement/': typeof WorkspaceAppProcurementIndexRoute
   '/workspace/app/store/': typeof WorkspaceAppStoreIndexRoute
@@ -547,6 +578,7 @@ export interface FileRoutesByTo {
   '/workspace/account-type': typeof WorkspaceAccountTypeRoute
   '/workspace/forgot-password': typeof WorkspaceForgotPasswordRoute
   '/workspace/login': typeof WorkspaceLoginRoute
+  '/workspace/wall': typeof WorkspaceWallRoute
   '/superadmin': typeof SuperadminIndexRoute
   '/workspace/app/accounts': typeof WorkspaceAppAccountsRoute
   '/workspace/app/add-account': typeof WorkspaceAppAddAccountRoute
@@ -593,14 +625,17 @@ export interface FileRoutesByTo {
   '/workspace/app': typeof WorkspaceAppIndexRoute
   '/workspace/app/active-dispatch/$dispatchId': typeof WorkspaceAppActiveDispatchDispatchIdRoute
   '/workspace/app/procurement/inventory': typeof WorkspaceAppProcurementInventoryRoute
+  '/workspace/app/store/inventory': typeof WorkspaceAppStoreInventoryRoute
   '/workspace/app/store/issue-history': typeof WorkspaceAppStoreIssueHistoryRoute
   '/workspace/app/store/parts-request': typeof WorkspaceAppStorePartsRequestRoute
   '/workspace/app/store/procurement': typeof WorkspaceAppStoreProcurementRoute
   '/workspace/customer-portal/$requestId': typeof WorkspaceCustomerPortalAuthRequestIdRoute
   '/workspace/customer-portal/dashboard': typeof WorkspaceCustomerPortalAuthDashboardRoute
+  '/workspace/customer-portal/fuel': typeof WorkspaceCustomerPortalAuthFuelRoute
   '/workspace/customer-portal/loading-site': typeof WorkspaceCustomerPortalAuthLoadingSiteRoute
   '/workspace/customer-portal/notifications': typeof WorkspaceCustomerPortalAuthNotificationsRoute
   '/workspace/customer-portal/request': typeof WorkspaceCustomerPortalAuthRequestRoute
+  '/workspace/customer-portal/store': typeof WorkspaceCustomerPortalAuthStoreRoute
   '/workspace/app/active-dispatch': typeof WorkspaceAppActiveDispatchIndexRoute
   '/workspace/app/procurement': typeof WorkspaceAppProcurementIndexRoute
   '/workspace/app/store': typeof WorkspaceAppStoreIndexRoute
@@ -617,6 +652,7 @@ export interface FileRoutesById {
   '/workspace/customer-portal': typeof WorkspaceCustomerPortalRouteWithChildren
   '/workspace/forgot-password': typeof WorkspaceForgotPasswordRoute
   '/workspace/login': typeof WorkspaceLoginRoute
+  '/workspace/wall': typeof WorkspaceWallRoute
   '/superadmin/': typeof SuperadminIndexRoute
   '/workspace/app/accounts': typeof WorkspaceAppAccountsRoute
   '/workspace/app/active-dispatch': typeof WorkspaceAppActiveDispatchRouteWithChildren
@@ -666,14 +702,17 @@ export interface FileRoutesById {
   '/workspace/customer-portal/': typeof WorkspaceCustomerPortalIndexRoute
   '/workspace/app/active-dispatch/$dispatchId': typeof WorkspaceAppActiveDispatchDispatchIdRoute
   '/workspace/app/procurement/inventory': typeof WorkspaceAppProcurementInventoryRoute
+  '/workspace/app/store/inventory': typeof WorkspaceAppStoreInventoryRoute
   '/workspace/app/store/issue-history': typeof WorkspaceAppStoreIssueHistoryRoute
   '/workspace/app/store/parts-request': typeof WorkspaceAppStorePartsRequestRoute
   '/workspace/app/store/procurement': typeof WorkspaceAppStoreProcurementRoute
   '/workspace/customer-portal/_auth/$requestId': typeof WorkspaceCustomerPortalAuthRequestIdRoute
   '/workspace/customer-portal/_auth/dashboard': typeof WorkspaceCustomerPortalAuthDashboardRoute
+  '/workspace/customer-portal/_auth/fuel': typeof WorkspaceCustomerPortalAuthFuelRoute
   '/workspace/customer-portal/_auth/loading-site': typeof WorkspaceCustomerPortalAuthLoadingSiteRoute
   '/workspace/customer-portal/_auth/notifications': typeof WorkspaceCustomerPortalAuthNotificationsRoute
   '/workspace/customer-portal/_auth/request': typeof WorkspaceCustomerPortalAuthRequestRoute
+  '/workspace/customer-portal/_auth/store': typeof WorkspaceCustomerPortalAuthStoreRoute
   '/workspace/app/active-dispatch/': typeof WorkspaceAppActiveDispatchIndexRoute
   '/workspace/app/procurement/': typeof WorkspaceAppProcurementIndexRoute
   '/workspace/app/store/': typeof WorkspaceAppStoreIndexRoute
@@ -691,6 +730,7 @@ export interface FileRouteTypes {
     | '/workspace/customer-portal'
     | '/workspace/forgot-password'
     | '/workspace/login'
+    | '/workspace/wall'
     | '/superadmin/'
     | '/workspace/app/accounts'
     | '/workspace/app/active-dispatch'
@@ -739,14 +779,17 @@ export interface FileRouteTypes {
     | '/workspace/customer-portal/'
     | '/workspace/app/active-dispatch/$dispatchId'
     | '/workspace/app/procurement/inventory'
+    | '/workspace/app/store/inventory'
     | '/workspace/app/store/issue-history'
     | '/workspace/app/store/parts-request'
     | '/workspace/app/store/procurement'
     | '/workspace/customer-portal/$requestId'
     | '/workspace/customer-portal/dashboard'
+    | '/workspace/customer-portal/fuel'
     | '/workspace/customer-portal/loading-site'
     | '/workspace/customer-portal/notifications'
     | '/workspace/customer-portal/request'
+    | '/workspace/customer-portal/store'
     | '/workspace/app/active-dispatch/'
     | '/workspace/app/procurement/'
     | '/workspace/app/store/'
@@ -760,6 +803,7 @@ export interface FileRouteTypes {
     | '/workspace/account-type'
     | '/workspace/forgot-password'
     | '/workspace/login'
+    | '/workspace/wall'
     | '/superadmin'
     | '/workspace/app/accounts'
     | '/workspace/app/add-account'
@@ -806,14 +850,17 @@ export interface FileRouteTypes {
     | '/workspace/app'
     | '/workspace/app/active-dispatch/$dispatchId'
     | '/workspace/app/procurement/inventory'
+    | '/workspace/app/store/inventory'
     | '/workspace/app/store/issue-history'
     | '/workspace/app/store/parts-request'
     | '/workspace/app/store/procurement'
     | '/workspace/customer-portal/$requestId'
     | '/workspace/customer-portal/dashboard'
+    | '/workspace/customer-portal/fuel'
     | '/workspace/customer-portal/loading-site'
     | '/workspace/customer-portal/notifications'
     | '/workspace/customer-portal/request'
+    | '/workspace/customer-portal/store'
     | '/workspace/app/active-dispatch'
     | '/workspace/app/procurement'
     | '/workspace/app/store'
@@ -829,6 +876,7 @@ export interface FileRouteTypes {
     | '/workspace/customer-portal'
     | '/workspace/forgot-password'
     | '/workspace/login'
+    | '/workspace/wall'
     | '/superadmin/'
     | '/workspace/app/accounts'
     | '/workspace/app/active-dispatch'
@@ -878,14 +926,17 @@ export interface FileRouteTypes {
     | '/workspace/customer-portal/'
     | '/workspace/app/active-dispatch/$dispatchId'
     | '/workspace/app/procurement/inventory'
+    | '/workspace/app/store/inventory'
     | '/workspace/app/store/issue-history'
     | '/workspace/app/store/parts-request'
     | '/workspace/app/store/procurement'
     | '/workspace/customer-portal/_auth/$requestId'
     | '/workspace/customer-portal/_auth/dashboard'
+    | '/workspace/customer-portal/_auth/fuel'
     | '/workspace/customer-portal/_auth/loading-site'
     | '/workspace/customer-portal/_auth/notifications'
     | '/workspace/customer-portal/_auth/request'
+    | '/workspace/customer-portal/_auth/store'
     | '/workspace/app/active-dispatch/'
     | '/workspace/app/procurement/'
     | '/workspace/app/store/'
@@ -977,6 +1028,13 @@ declare module '@tanstack/react-router' {
       path: '/login'
       fullPath: '/workspace/login'
       preLoaderRoute: typeof WorkspaceLoginRouteImport
+      parentRoute: typeof WorkspaceRoute
+    }
+    '/workspace/wall': {
+      id: '/workspace/wall'
+      path: '/wall'
+      fullPath: '/workspace/wall'
+      preLoaderRoute: typeof WorkspaceWallRouteImport
       parentRoute: typeof WorkspaceRoute
     }
     '/workspace/app/': {
@@ -1336,6 +1394,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof WorkspaceAppStoreIndexRouteImport
       parentRoute: typeof WorkspaceAppRoute
     }
+    '/workspace/app/store/inventory': {
+      id: '/workspace/app/store/inventory'
+      path: '/store/inventory'
+      fullPath: '/workspace/app/store/inventory'
+      preLoaderRoute: typeof WorkspaceAppStoreInventoryRouteImport
+      parentRoute: typeof WorkspaceAppRoute
+    }
     '/workspace/app/store/issue-history': {
       id: '/workspace/app/store/issue-history'
       path: '/store/issue-history'
@@ -1371,6 +1436,13 @@ declare module '@tanstack/react-router' {
       preLoaderRoute: typeof WorkspaceCustomerPortalAuthDashboardRouteImport
       parentRoute: typeof WorkspaceCustomerPortalAuthRoute
     }
+    '/workspace/customer-portal/_auth/fuel': {
+      id: '/workspace/customer-portal/_auth/fuel'
+      path: '/fuel'
+      fullPath: '/workspace/customer-portal/fuel'
+      preLoaderRoute: typeof WorkspaceCustomerPortalAuthFuelRouteImport
+      parentRoute: typeof WorkspaceCustomerPortalAuthRoute
+    }
     '/workspace/customer-portal/_auth/loading-site': {
       id: '/workspace/customer-portal/_auth/loading-site'
       path: '/loading-site'
@@ -1390,6 +1462,13 @@ declare module '@tanstack/react-router' {
       path: '/request'
       fullPath: '/workspace/customer-portal/request'
       preLoaderRoute: typeof WorkspaceCustomerPortalAuthRequestRouteImport
+      parentRoute: typeof WorkspaceCustomerPortalAuthRoute
+    }
+    '/workspace/customer-portal/_auth/store': {
+      id: '/workspace/customer-portal/_auth/store'
+      path: '/store'
+      fullPath: '/workspace/customer-portal/store'
+      preLoaderRoute: typeof WorkspaceCustomerPortalAuthStoreRouteImport
       parentRoute: typeof WorkspaceCustomerPortalAuthRoute
     }
   }
@@ -1473,6 +1552,7 @@ interface WorkspaceAppRouteChildren {
   WorkspaceAppTruckAvailabilityRoute: typeof WorkspaceAppTruckAvailabilityRoute
   WorkspaceAppUnauthorizedRoute: typeof WorkspaceAppUnauthorizedRoute
   WorkspaceAppIndexRoute: typeof WorkspaceAppIndexRoute
+  WorkspaceAppStoreInventoryRoute: typeof WorkspaceAppStoreInventoryRoute
   WorkspaceAppStoreIssueHistoryRoute: typeof WorkspaceAppStoreIssueHistoryRoute
   WorkspaceAppStorePartsRequestRoute: typeof WorkspaceAppStorePartsRequestRoute
   WorkspaceAppStoreProcurementRoute: typeof WorkspaceAppStoreProcurementRoute
@@ -1524,6 +1604,7 @@ const WorkspaceAppRouteChildren: WorkspaceAppRouteChildren = {
   WorkspaceAppTruckAvailabilityRoute: WorkspaceAppTruckAvailabilityRoute,
   WorkspaceAppUnauthorizedRoute: WorkspaceAppUnauthorizedRoute,
   WorkspaceAppIndexRoute: WorkspaceAppIndexRoute,
+  WorkspaceAppStoreInventoryRoute: WorkspaceAppStoreInventoryRoute,
   WorkspaceAppStoreIssueHistoryRoute: WorkspaceAppStoreIssueHistoryRoute,
   WorkspaceAppStorePartsRequestRoute: WorkspaceAppStorePartsRequestRoute,
   WorkspaceAppStoreProcurementRoute: WorkspaceAppStoreProcurementRoute,
@@ -1537,9 +1618,11 @@ const WorkspaceAppRouteWithChildren = WorkspaceAppRoute._addFileChildren(
 interface WorkspaceCustomerPortalAuthRouteChildren {
   WorkspaceCustomerPortalAuthRequestIdRoute: typeof WorkspaceCustomerPortalAuthRequestIdRoute
   WorkspaceCustomerPortalAuthDashboardRoute: typeof WorkspaceCustomerPortalAuthDashboardRoute
+  WorkspaceCustomerPortalAuthFuelRoute: typeof WorkspaceCustomerPortalAuthFuelRoute
   WorkspaceCustomerPortalAuthLoadingSiteRoute: typeof WorkspaceCustomerPortalAuthLoadingSiteRoute
   WorkspaceCustomerPortalAuthNotificationsRoute: typeof WorkspaceCustomerPortalAuthNotificationsRoute
   WorkspaceCustomerPortalAuthRequestRoute: typeof WorkspaceCustomerPortalAuthRequestRoute
+  WorkspaceCustomerPortalAuthStoreRoute: typeof WorkspaceCustomerPortalAuthStoreRoute
 }
 
 const WorkspaceCustomerPortalAuthRouteChildren: WorkspaceCustomerPortalAuthRouteChildren =
@@ -1548,12 +1631,15 @@ const WorkspaceCustomerPortalAuthRouteChildren: WorkspaceCustomerPortalAuthRoute
       WorkspaceCustomerPortalAuthRequestIdRoute,
     WorkspaceCustomerPortalAuthDashboardRoute:
       WorkspaceCustomerPortalAuthDashboardRoute,
+    WorkspaceCustomerPortalAuthFuelRoute: WorkspaceCustomerPortalAuthFuelRoute,
     WorkspaceCustomerPortalAuthLoadingSiteRoute:
       WorkspaceCustomerPortalAuthLoadingSiteRoute,
     WorkspaceCustomerPortalAuthNotificationsRoute:
       WorkspaceCustomerPortalAuthNotificationsRoute,
     WorkspaceCustomerPortalAuthRequestRoute:
       WorkspaceCustomerPortalAuthRequestRoute,
+    WorkspaceCustomerPortalAuthStoreRoute:
+      WorkspaceCustomerPortalAuthStoreRoute,
   }
 
 const WorkspaceCustomerPortalAuthRouteWithChildren =
@@ -1586,6 +1672,7 @@ interface WorkspaceRouteChildren {
   WorkspaceCustomerPortalRoute: typeof WorkspaceCustomerPortalRouteWithChildren
   WorkspaceForgotPasswordRoute: typeof WorkspaceForgotPasswordRoute
   WorkspaceLoginRoute: typeof WorkspaceLoginRoute
+  WorkspaceWallRoute: typeof WorkspaceWallRoute
 }
 
 const WorkspaceRouteChildren: WorkspaceRouteChildren = {
@@ -1594,6 +1681,7 @@ const WorkspaceRouteChildren: WorkspaceRouteChildren = {
   WorkspaceCustomerPortalRoute: WorkspaceCustomerPortalRouteWithChildren,
   WorkspaceForgotPasswordRoute: WorkspaceForgotPasswordRoute,
   WorkspaceLoginRoute: WorkspaceLoginRoute,
+  WorkspaceWallRoute: WorkspaceWallRoute,
 }
 
 const WorkspaceRouteWithChildren = WorkspaceRoute._addFileChildren(

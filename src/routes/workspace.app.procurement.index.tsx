@@ -5,6 +5,8 @@ import { Download, FileText, Plus, Trash2, X } from "lucide-react";
 import { fetchApi } from "@/lib/fleetopsx/apiClient";
 import { authService } from "@/lib/fleetopsx/services";
 import { formatBytes, prepareDocument } from "@/lib/fleetopsx/scan-document";
+import { poReference } from "@/lib/fleetopsx/display-ids";
+import { lastAskedBy, rememberAskedBy } from "@/lib/fleetopsx/asked-by";
 
 /**
  * PROCUREMENT — the buying desk (PRD, Nov 2026).
@@ -15,7 +17,7 @@ import { formatBytes, prepareDocument } from "@/lib/fleetopsx/scan-document";
  * price trail, and the proof-of-purchase documents tied to the PO they paid for.
  */
 
-type Tab = "Inbox" | "Low stock" | "Restock" | "Vendors" | "Price history" | "Documents";
+type Tab = "Inbox" | "History" | "Low stock" | "Restock" | "Vendors" | "Price history" | "Documents";
 
 /** A restock ask, as the approving queue reads it. */
 type RestockAsk = {
@@ -57,6 +59,14 @@ type Po = {
   receivedUnitCost?: number | null;
   receivedAt?: string | null;
   receivedBy?: string | null;
+  // The decision trail — every one of these is written by the API and was
+  // never shown anywhere, so an approved PO left the desk with no record.
+  submittedAt?: string | null;
+  submittedBy?: string | null;
+  approvedAt?: string | null;
+  approvedBy?: string | null;
+  decisionNote?: string | null;
+  updatedAt?: string | null;
 };
 type Item = { id: string; sku: string; name: string; category: string; stock: number; reorderLevel: number; unitCost?: number; status: string };
 type Vendor = { id: string; name: string; contactName?: string | null; phone?: string | null; email?: string | null; location?: string | null; notes?: string | null; status?: string };
@@ -85,7 +95,16 @@ const ROLES = [
   "Platform Admin",
 ];
 const SOURCES = ["Store", "Engineering", "TM", "Procurement"];
-const STATUSES = ["All", "Requested", "Sourcing", "Procured", "Rejected"];
+const STATUSES = [
+  "All",
+  "Requested",
+  "Sourcing",
+  "Awaiting TM Approval",
+  "Approved",
+  "Queried",
+  "Procured",
+  "Rejected",
+];
 
 export const Route = createFileRoute("/workspace/app/procurement/")({
   beforeLoad: () => {
@@ -95,10 +114,23 @@ export const Route = createFileRoute("/workspace/app/procurement/")({
   component: ProcurementPage,
 });
 
+/** A PO's name on screen: its reference, or a short code when the row only
+ *  carries the API's uuid (engineering-raised buys store one). */
+const poCode = poReference;
+
 const money = (n?: number | null) =>
   n === null || n === undefined || Number.isNaN(Number(n)) ? "—" : "₦" + Number(n).toLocaleString("en-NG", { maximumFractionDigits: 0 });
-const when = (d?: string | null) =>
-  d ? new Date(d).toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" }) : "—";
+/* Date and time together — a buyer chasing a PO needs to know when it was asked
+ * for, not just which day. Invalid values read "—" instead of "Invalid Date". */
+const when = (d?: string | null) => {
+  if (!d) return "—";
+  const at = new Date(d);
+  if (Number.isNaN(at.getTime())) return "—";
+  const date = at.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
+  const hh = String(at.getHours()).padStart(2, "0");
+  const mm = String(at.getMinutes()).padStart(2, "0");
+  return `${date} · ${hh}:${mm}`;
+};
 const sourceTone: Record<string, string> = {
   Store: "bg-[#EAF2FF] text-[#1D5FD0]",
   Engineering: "bg-[#FFF1E6] text-[#B25A00]",
@@ -106,9 +138,9 @@ const sourceTone: Record<string, string> = {
   Procurement: "bg-[#E9F7EF] text-[#127A45]",
 };
 const statusTone = (s: string) =>
-  s === "Procured" ? "bg-[#E9F7EF] text-[#127A45]"
-  : s === "Rejected" ? "bg-[#FDECEC] text-[#B42318]"
-  : s === "Sourcing" ? "bg-[#FFF7E6] text-[#8A5A00]"
+  s === "Procured" || s === "Approved" ? "bg-[#E9F7EF] text-[#127A45]"
+  : s === "Rejected" || s === "Queried" ? "bg-[#FDECEC] text-[#B42318]"
+  : s === "Sourcing" || s === "Awaiting TM Approval" || s === "Awaiting Receipt Approval" ? "bg-[#FFF7E6] text-[#8A5A00]"
   : "bg-[#EEF2F7] text-[#41556B]";
 
 function ProcurementPage() {
@@ -128,7 +160,11 @@ function ProcurementPage() {
   // own reorders, picked apart by the desk that asked.
   const [channel, setChannel] = useState("All");
   const [raising, setRaising] = useState(false);
+  /** The PO being sent to the Transport Manager for the spend. */
+  const [submittingPo, setSubmittingPo] = useState<Po | null>(null);
   const [filingDoc, setFilingDoc] = useState(false);
+  /** The received PO whose paid price is being restated. */
+  const [correcting, setCorrecting] = useState<Po | null>(null);
 
   // Each feed stands on its own: a single endpoint being down must not blank
   // the whole desk, so every tab keeps whatever did arrive.
@@ -171,26 +207,102 @@ function ProcurementPage() {
     };
   }, [load]);
 
-  const open = useMemo(() => requests.filter((r) => !["Procured", "Rejected"].includes(r.status)), [requests]);
+  /**
+   * ONE SET OF NUMBERS FOR ONE DESK (owner report, 25 Nov 2026: "Inbox 5 but I am
+   * seeing only 2").
+   *
+   * The tab counted every open request while the table drew only this seat's
+   * work, so the badge promised rows that were never going to appear. The count
+   * and the list now come from the same set — what this reader can act on — and
+   * the rest is stated plainly in the strip above the table instead of being
+   * hidden inside a number.
+   */
+  const canDecideHere = authService
+    .getRoles()
+    .some((r: string) => r === "Transport Manager" || r === "Platform Admin");
+  const openAll = useMemo(
+    () => requests.filter((r) => !["Procured", "Rejected"].includes(r.status)),
+    [requests],
+  );
+  const seatRows = useMemo(
+    () =>
+      requests.filter((r) => {
+        // The buying desk works the whole ledger; the other seats do not.
+        if (!canDecideHere) return true;
+        // His own buys (a fuel restock he raised) stay in his view: he wrote them.
+        if ((r.source || "Store") === "TM") return true;
+        return ["Awaiting TM Approval", "Awaiting Receipt Approval"].includes(r.status);
+      }),
+    [requests, canDecideHere],
+  );
+  const open = useMemo(
+    () => seatRows.filter((r) => !["Procured", "Rejected"].includes(r.status)),
+    [seatRows],
+  );
+  /** Open, but not this seat's: still with Procurement, approving or buying. */
+  const buyingDeskHeld = useMemo(() => {
+    const mine = new Set(seatRows.map((r) => r.id));
+    return openAll.filter((r) => !mine.has(r.id));
+  }, [openAll, seatRows]);
   const lowStock = useMemo(() => items.filter((i) => i.stock <= i.reorderLevel), [items]);
   const search = q.trim().toLowerCase();
   const channelCount = useMemo(() => {
     const counts: Record<string, number> = {};
-    for (const r of requests) {
-      if (["Procured", "Rejected"].includes(r.status)) continue;
+    for (const r of open) {
       const key = r.source || "Store";
       counts[key] = (counts[key] || 0) + 1;
     }
     return counts;
-  }, [requests]);
+  }, [open]);
+  // A PO raised off a shelf line used to carry only its SKU, so the board
+  // printed "SP0270" twice and the desk could not tell what was being bought.
+  // The shelf book names those rows; anything the book does not know keeps the
+  // name it arrived with.
+  const shelfNames = useMemo(
+    () => Object.fromEntries(items.map((i) => [String(i.sku || "").trim().toLowerCase(), i.name])),
+    [items],
+  );
   const inbox = useMemo(
-    () => requests.filter((r) => {
+    () => seatRows.filter((r) => {
       if (channel !== "All" && (r.source || "Store") !== channel) return false;
       if (status !== "All" && r.status !== status) return false;
       if (!search) return true;
-      return [r.partName, r.linkedId, r.requestedBy, r.vendor, r.source, r.sku].some((v) => String(v ?? "").toLowerCase().includes(search));
+      const named = shelfNames[String(r.sku || r.partName || "").trim().toLowerCase()] || "";
+      return [r.partName, named, r.linkedId, r.requestedBy, r.vendor, r.source, r.sku].some((v) => String(v ?? "").toLowerCase().includes(search));
     }),
-    [requests, status, search],
+    [seatRows, channel, status, search, shelfNames],
+  );
+  /**
+   * WHAT WAS DECIDED, AND WHEN (owner report, 25 Nov 2026: "he approved
+   * something and it vanished — no way to track").
+   *
+   * The inbox is a work queue: a PO leaves it the moment it is approved, which
+   * is right for working and wrong for remembering. Every request carries its
+   * own stamps (asked, sent to the TM, approved by whom and when, received), so
+   * the trail is simply the rows that have one — every desk's, for every seat.
+   */
+  const decidedRows = useMemo(() => {
+    const stamp = (r: Po) =>
+      new Date(r.receivedAt || r.approvedAt || r.updatedAt || r.date || 0).getTime();
+    return requests
+      .filter(
+        (r) =>
+          Boolean(r.approvedAt) ||
+          ["Procured", "Rejected", "Queried"].includes(String(r.status)),
+      )
+      .sort((a, b) => stamp(b) - stamp(a));
+  }, [requests]);
+  const historySearch = q.trim().toLowerCase();
+  const historyRows = useMemo(
+    () =>
+      decidedRows.filter((r) => {
+        if (status !== "All" && r.status !== status) return false;
+        if (!historySearch) return true;
+        const named = shelfNames[String(r.sku || r.partName || "").trim().toLowerCase()] || "";
+        return [r.partName, named, r.linkedId, r.requestedBy, r.vendor, r.source, r.sku, r.approvedBy, r.decisionNote]
+          .some((v) => String(v ?? "").toLowerCase().includes(historySearch));
+      }),
+    [decidedRows, status, historySearch, shelfNames],
   );
   const priceRows = useMemo(
     () => purchases.filter((p) => !search || [p.itemName, p.sku, p.vendor, p.reference].some((v) => String(v ?? "").toLowerCase().includes(search))),
@@ -257,6 +369,96 @@ function ProcurementPage() {
     URL.revokeObjectURL(url);
   };
 
+  /**
+   * WHO SIGNS THE SPEND. The Transport Manager (or Platform Admin) approves a
+   * PO here on the buying desk — the same rule the API's decision endpoint
+   * enforces — so a purchase cannot reach stock without his yes.
+   */
+  const canDecidePo = canDecideHere;
+
+  /**
+   * TWO DECISIONS WEAR ONE BUTTON (owner word, 19 Nov 2026).
+   *
+   * The buying desk books the receipt and the stock waits on the TM's word: a
+   * held receipt is decided through `/receipt-decision`, not `/decision`, and
+   * the two rows ask different questions when he rejects one — a receipt is
+   * rejected for a wrong COUNT or PRICE, a purchase for a wrong VENDOR or PART.
+   * The button that opens this call says "Confirm receipt" on a held receipt.
+   */
+  const decidePo = async (po: Po, approve: boolean) => {
+    const onReceipt = po.status === "Awaiting Receipt Approval";
+    let note = "";
+    if (!approve) {
+      note = (
+        window.prompt(
+          onReceipt
+            ? `Reject the receipt for ${poCode(po)} — what is wrong with the count or the price?`
+            : `Send ${poCode(po)} back to Procurement — what must change (cheaper vendor, wrong part)?`,
+          "",
+        ) ?? ""
+      ).trim();
+      if (!note) return;
+    }
+    try {
+      await fetchApi(
+        onReceipt ? `/procurement/${po.id}/receipt-decision` : `/procurement/${po.id}/decision`,
+        {
+          method: "POST",
+          // The receipt endpoint reads `reason`; the PO endpoint reads `note`.
+          body: JSON.stringify({ approve, note, reason: note }),
+        },
+      );
+      toast.success(
+        onReceipt
+          ? approve
+            ? `${poCode(po)} receipt confirmed — now in stock.`
+            : `${poCode(po)} receipt rejected and sent back to Procurement.`
+          : approve
+            ? `${poCode(po)} approved — Procurement may buy it.`
+            : `${poCode(po)} queried and sent back to Procurement.`,
+      );
+      void load();
+    } catch (e: any) {
+      toast.error(e?.message || "Could not save that decision.");
+    }
+  };
+
+  /**
+   * PROCUREMENT'S REVIEW IS ITS OWN ACTION (owner word, 25 Nov 2026).
+   *
+   * The desk had one forward button, "Send to TM", which refused to move until
+   * a vendor and a quoted price were typed — so a request the buyer could not
+   * price yet just sat there, and the fallback was a rejection with no reason.
+   * Approve sends the request (and every line of it) to the Transport Manager
+   * with the budgeted figure; Reject asks why and the store reads it.
+   */
+  const reviewPo = async (po: Po, approve: boolean) => {
+    let note = "";
+    if (!approve) {
+      note = (
+        window.prompt(
+          `Reject ${poCode(po)} — why? The store reads this reason on its own card.`,
+          "",
+        ) ?? ""
+      ).trim();
+      if (!note) return;
+    }
+    try {
+      await fetchApi(`/procurement/${po.id}/review`, {
+        method: "POST",
+        body: JSON.stringify({ approve, note }),
+      });
+      toast.success(
+        approve
+          ? `${poCode(po)} approved — now with the Transport Manager.`
+          : `${poCode(po)} rejected — the store has the reason.`,
+      );
+      void load();
+    } catch (e: any) {
+      toast.error(e?.message || "Could not save that review.");
+    }
+  };
+
   const pendingRestocks = restocks.filter((r) => r.status === "Pending");
   /** Only the Transport Manager (or Platform Admin) decides a restock. */
   const canDecideRestock = authService
@@ -282,6 +484,7 @@ function ProcurementPage() {
 
   const tabs: Array<{ key: Tab; count: number }> = [
     { key: "Inbox", count: open.length },
+    { key: "History", count: decidedRows.length },
     { key: "Low stock", count: lowStock.length },
     { key: "Restock", count: pendingRestocks.length },
     { key: "Vendors", count: vendors.length },
@@ -311,7 +514,12 @@ function ProcurementPage() {
         {tabs.map((t) => (
           <button
             key={t.key}
-            onClick={() => setTab(t.key)}
+            onClick={() => {
+              setTab(t.key);
+              // The status filter belongs to one tab at a time; carrying
+              // "Approved" into the inbox would hide every open row.
+              setStatus("All");
+            }}
             className={
               "flex items-center gap-2 rounded-lg px-3 py-1.5 text-[12.5px] font-medium transition " +
               (tab === t.key ? "bg-[#1B2432] text-white" : "text-[#5A6B7F] hover:bg-[#F4F7FA]")
@@ -323,6 +531,16 @@ function ProcurementPage() {
         ))}
       </div>
 
+      {/**
+       * THE DESK'S OWN WORK COMES FIRST (owner word, 25 Nov 2026).
+       *
+       * The read-only "still with Procurement" strip used to sit between the
+       * tabs and the inbox, so on a full day the Transport Manager's search
+       * box and his own empty/actionable inbox were pushed below fourteen
+       * rows of someone else's progress. The buying desk's panel — search,
+       * filters and the requests he must act on — is now directly under the
+       * tabs, and the progress strip follows it.
+       */}
       <div className="rounded-2xl border border-[#E7ECF2] bg-white">
         <div className="flex flex-wrap items-center gap-2 border-b border-[#EDF0F4] px-4 py-3">
           <input
@@ -331,7 +549,7 @@ function ProcurementPage() {
             placeholder={tab === "Vendors" ? "Search vendors" : tab === "Documents" ? "Search documents" : "Search part, PO or vendor"}
             className="h-9 w-full max-w-[280px] rounded-lg border border-[#E2E8F0] px-3 text-[12.5px] outline-none focus:border-[#1B2432]"
           />
-          {tab === "Inbox" && (
+          {(tab === "Inbox" || tab === "History") && (
             <select value={status} onChange={(e) => setStatus(e.target.value)} className="h-9 rounded-lg border border-[#E2E8F0] px-2 text-[12.5px]">
               {STATUSES.map((s) => <option key={s} value={s}>{s === "All" ? "All statuses" : s}</option>)}
             </select>
@@ -378,7 +596,19 @@ function ProcurementPage() {
         {loading ? (
           <p className="px-4 py-10 text-center text-[13px] text-[#6B7788]">Loading the buying desk…</p>
         ) : tab === "Inbox" ? (
-          <Inbox rows={inbox} onReceive={setReceiving} onAdvance={advance} />
+          <Inbox
+            rows={inbox}
+            shelfNames={shelfNames}
+            canDecide={canDecidePo}
+            onReceive={setReceiving}
+            onAdvance={advance}
+            onSubmit={setSubmittingPo}
+            onDecide={(po, approve) => void decidePo(po, approve)}
+            onReview={(po, approve) => void reviewPo(po, approve)}
+            onCorrect={setCorrecting}
+          />
+        ) : tab === "History" ? (
+          <History rows={historyRows} shelfNames={shelfNames} />
         ) : tab === "Low stock" ? (
           <LowStock rows={lowStock} onRaise={raiseFromShelf} />
         ) : tab === "Restock" ? (
@@ -402,12 +632,27 @@ function ProcurementPage() {
         )}
       </div>
 
+      {tab === "Inbox" && canDecideHere && buyingDeskHeld.length > 0 && (
+        <HeldByProcurement rows={buyingDeskHeld} shelfNames={shelfNames} />
+      )}
+
       {receiving && (
         <ReceiveModal
           po={receiving}
           vendors={vendors}
           onClose={() => setReceiving(null)}
           onDone={load}
+        />
+      )}
+      {submittingPo && (
+        <SendToTmModal
+          po={submittingPo}
+          vendors={vendors}
+          onClose={() => setSubmittingPo(null)}
+          onDone={() => {
+            setSubmittingPo(null);
+            void load();
+          }}
         />
       )}
       {vendorDraft && (
@@ -423,6 +668,16 @@ function ProcurementPage() {
           vendors={vendors}
           onClose={() => setRaising(false)}
           onDone={load}
+        />
+      )}
+      {correcting && (
+        <CorrectCostModal
+          po={correcting}
+          onClose={() => setCorrecting(null)}
+          onDone={() => {
+            setCorrecting(null);
+            void load();
+          }}
         />
       )}
       {filingDoc && (
@@ -450,8 +705,53 @@ function Th({ children }: { children: React.ReactNode }) {
   return <th className="border-b border-[#EDF0F4] px-4 py-2.5 text-[10.5px] font-semibold uppercase tracking-wide text-[#8896A6]">{children}</th>;
 }
 
-function Inbox({ rows, onReceive, onAdvance }: { rows: Po[]; onReceive: (po: Po) => void; onAdvance: (po: Po, s: string) => void }) {
+function Inbox({
+  rows,
+  shelfNames,
+  canDecide,
+  onReceive,
+  onCorrect,
+  onAdvance,
+  onSubmit,
+  onDecide,
+  onReview,
+}: {
+  rows: Po[];
+  /** Shelf SKU → the part's real name, so a SKU-only PO still reads. */
+  shelfNames: Record<string, string>;
+  /** The Transport Manager's desk: he signs the spend, no one else. */
+  canDecide: boolean;
+  onReceive: (po: Po) => void;
+  /** A received price that was keyed wrong — restate it on the record. */
+  onCorrect: (po: Po) => void;
+  onAdvance: (po: Po, s: string) => void;
+  /** Procurement names the vendor and the quote, then sends it up. */
+  onSubmit: (po: Po) => void;
+  onDecide: (po: Po, approve: boolean) => void;
+  /** Procurement's own review: approve it up to the TM, or reject it with a reason. */
+  onReview: (po: Po, approve: boolean) => void;
+}) {
   if (!rows.length) return <p className="px-4 py-10 text-center text-[13px] text-[#6B7788]">Nothing in the inbox. Requests from Store, Engineering and the TM land here.</p>;
+  /**
+   * THE READER'S OWN DECISIONS COME FIRST (owner word, 19 Nov 2026).
+   *
+   * On the Transport Manager's desk, a PO waiting on his signature used to sit
+   * wherever it fell — under drafts the buying desk had not even quoted yet —
+   * so clearing them meant scrolling the whole inbox. Anything he can approve
+   * is lifted; for the buying desk the same rule lifts its own pending work
+   * (quote it, source it) above the spend already with the TM. Nothing inside
+   * either half is reordered.
+   */
+  const forThisDesk = (s: string) =>
+    canDecide
+      ? s === "Awaiting TM Approval"
+      : ["Requested", "Sourcing", "Queried"].includes(s);
+  const ordered = [...rows].sort((a, b) => {
+    const mine = forThisDesk(a.status);
+    const theirs = forThisDesk(b.status);
+    if (mine !== theirs) return mine ? -1 : 1;
+    return 0;
+  });
   return (
     <div className="overflow-x-auto">
       <table className="w-full min-w-[900px] border-collapse text-left">
@@ -459,11 +759,11 @@ function Inbox({ rows, onReceive, onAdvance }: { rows: Po[]; onReceive: (po: Po)
           <tr><Th>PO</Th><Th>Part</Th><Th>Qty</Th><Th>From</Th><Th>Asked by</Th><Th>Est. cost</Th><Th>Status</Th><Th>Action</Th></tr>
         </thead>
         <tbody>
-          {rows.map((r) => (
+          {ordered.map((r) => (
             <tr key={r.id} className="border-b border-[#F2F5F8] last:border-0">
-              <td className="px-4 py-2.5 text-[12px] font-medium text-[#41556B]">{r.linkedId}</td>
+              <td className="px-4 py-2.5 text-[12px] font-medium text-[#41556B]">{poCode(r)}</td>
               <td className="px-4 py-2.5">
-                <p className="text-[12.5px] font-medium text-[#1B2432]">{r.partName}</p>
+                <p className="text-[12.5px] font-medium text-[#1B2432]">{shelfNames[String(r.sku || r.partName || "").trim().toLowerCase()] || r.partName}</p>
                 <p className="text-[11px] text-[#8896A6]">{r.sku || r.category || "Part"}{r.note ? " · " + r.note : ""}</p>
               </td>
               <td className="px-4 py-2.5 text-[12px] text-[#41556B]">{r.receivedQty ?? r.quantity}</td>
@@ -474,17 +774,300 @@ function Inbox({ rows, onReceive, onAdvance }: { rows: Po[]; onReceive: (po: Po)
               <td className="px-4 py-2.5 text-[12px] text-[#41556B]">{money(r.receivedUnitCost ?? r.unitPrice)}</td>
               <td className="px-4 py-2.5"><span className={"rounded-full px-2 py-0.5 text-[10.5px] font-semibold " + statusTone(r.status)}>{r.status}</span></td>
               <td className="px-4 py-2.5">
-                <div className="flex flex-wrap gap-1.5">
-                  {!["Procured", "Rejected"].includes(r.status) && (
+                {/*
+                 * THE CHAIN, IN ORDER: draft → vendor + quote → TM approval →
+                 * receive. Receive used to be offered on a draft PO, so the
+                 * store was told "not approved yet" and had nowhere to go —
+                 * the approval step had no screen at all.
+                 */}
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {/*
+                   * "SEND TO TM" IS THE BUYING DESK'S WORD (owner word, 19 Nov
+                   * 2026). The TM was reading his own desk with a button that
+                   * posts the PO to himself — the step he authorises had no
+                   * meaning on the seat that authorises it. Quoting the vendor
+                   * and sending it up belongs to procurement and only to
+                   * procurement; his own rows say whose desk holds them.
+                   */}
+                  {["Draft", "Requested", "Sourcing", "Queried"].includes(r.status) &&
+                    (!canDecide ? (
+                      <>
+                        {/* THE BUYING DESK'S DECISION, IN ITS OWN WORDS. It used to
+                            be "Send to TM" and refused to move without a vendor and
+                            a quote — which is pricing, not approving. */}
+                        <button
+                          onClick={() => onReview(r, true)}
+                          className="rounded-md bg-[#127A45] px-2.5 py-1 text-[11.5px] font-semibold text-white"
+                          title="Approve this request — it then reaches the Transport Manager's queue"
+                        >
+                          Approve → TM
+                        </button>
+                        <button
+                          onClick={() => onReview(r, false)}
+                          className="rounded-md border border-[#F3D6D6] px-2.5 py-1 text-[11.5px] font-medium text-[#B42318]"
+                          title="Reject it and tell the store why"
+                        >
+                          Reject
+                        </button>
+                        <button
+                          onClick={() => onSubmit(r)}
+                          className="rounded-md border border-[#E2E8F0] px-2.5 py-1 text-[11.5px] font-medium text-[#41556B]"
+                          title="Name the vendor and the quoted unit cost before sending it up"
+                        >
+                          Quote
+                        </button>
+                      </>
+                    ) : (
+                      <span className="text-[11px] text-[#8896A6]">With the buying desk</span>
+                    ))}
+                  {/* A HELD RECEIPT IS THE SAME DESK'S DECISION — the TM
+                      confirms what the buying desk counted before the stock
+                      lands, and says so in the button's own words. */}
+                  {["Awaiting TM Approval", "Awaiting Receipt Approval"].includes(r.status) ? (
+                    canDecide ? (
+                      <>
+                        <button onClick={() => onDecide(r, true)} className="rounded-md bg-[#127A45] px-2.5 py-1 text-[11.5px] font-semibold text-white">{r.status === "Awaiting Receipt Approval" ? "Confirm receipt" : "Approve"}</button>
+                        <button onClick={() => onDecide(r, false)} className="rounded-md border border-[#F3D6D6] px-2.5 py-1 text-[11.5px] font-medium text-[#B42318]">{r.status === "Awaiting Receipt Approval" ? "Reject" : "Query"}</button>
+                      </>
+                    ) : (
+                      <span className="text-[11px] text-[#8A5A00]">With the Transport Manager</span>
+                    )
+                  ) : null}
+                  {r.status === "Approved" && (
                     <button onClick={() => onReceive(r)} className="rounded-md bg-[#127A45] px-2.5 py-1 text-[11.5px] font-semibold text-white">Receive</button>
                   )}
-                  {r.status === "Requested" && (
-                    <button onClick={() => onAdvance(r, "Sourcing")} className="rounded-md border border-[#E2E8F0] px-2.5 py-1 text-[11.5px] font-medium text-[#41556B]">Sourcing</button>
-                  )}
-                  {!["Procured", "Rejected"].includes(r.status) && (
+                  {![
+                    "Procured",
+                    "Rejected",
+                    "Awaiting TM Approval",
+                    "Awaiting Receipt Approval",
+                    "Draft",
+                    "Requested",
+                    "Sourcing",
+                    "Queried",
+                  ].includes(r.status) && (
                     <button onClick={() => onAdvance(r, "Rejected")} className="rounded-md border border-[#F3D6D6] px-2.5 py-1 text-[11.5px] font-medium text-[#B42318]">Reject</button>
                   )}
-                  {r.status === "Procured" && <span className="text-[11px] text-[#8896A6]">{r.receivedBy ? "by " + r.receivedBy : "on the shelf"}</span>}
+                  {/* A RECEIVED PRICE CAN STILL BE WRONG (owner report, 30 Nov
+                      2026). The row used to read only who received it — the
+                      mistake sat on the books with no way back to it. */}
+                  {r.status === "Procured" && (
+                    <>
+                      <span className="text-[11px] text-[#8896A6]">{r.receivedBy ? "by " + r.receivedBy : "on the shelf"}</span>
+                      <button
+                        onClick={() => onCorrect(r)}
+                        className="rounded-md border border-[#E2E8F0] px-2.5 py-1 text-[11.5px] font-medium text-[#41556B]"
+                        title="Restate the price actually paid on this receipt"
+                      >
+                        Correct price
+                      </button>
+                    </>
+                  )}
+                  {r.status === "Rejected" && <span className="text-[11px] text-[#8896A6]">closed</span>}
+                </div>
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/**
+ * HISTORY — THE DECISION TRAIL (owner report, 25 Nov 2026).
+ *
+ * "He approved something and it vanished, no way to track." The inbox empties
+ * as work is cleared, which is correct for working but leaves the Transport
+ * Manager with no record of his own approvals. Every decided request stays
+ * here with the stamps the API already writes: when it was asked for, when it
+ * reached him, who approved it and at what minute, and when it was received.
+ */
+/**
+ * WHAT IS STILL WITH PROCUREMENT (owner word, 25 Nov 2026).
+ *
+ * The strip used to state a number — "8 requests are still with Procurement" —
+ * and nothing else, so the Transport Manager could not tell what those eight
+ * were or where each one stood. They are shown here, read-only, with the same
+ * columns as his own queue: the material, the quantity, who asked and when, and
+ * the exact step it is sitting on.
+ */
+function HeldByProcurement({
+  rows,
+  shelfNames,
+}: {
+  rows: Po[];
+  shelfNames: Record<string, string>;
+}) {
+  const ordered = [...rows].sort(
+    (a, b) => new Date(b.date || 0).getTime() - new Date(a.date || 0).getTime(),
+  );
+  /** Where the request actually is, in the chain the desks work. */
+  const where = (r: Po) => {
+    if (r.status === "Approved") return "You approved it — Procurement is buying and receiving it";
+    if (r.status === "Awaiting Receipt Approval") return "The receipt is waiting on your confirmation";
+    if (r.status === "Queried") return "You queried it — back with Procurement to re-quote";
+    if (r.status === "Sourcing") return "Procurement is sourcing it — not yet sent to you";
+    return "Awaiting Procurement's review — not yet sent to you";
+  };
+  return (
+    <div className="overflow-hidden rounded-xl border border-[#F3E3C3] bg-[#FFFBF2]">
+      <div className="border-b border-[#F3E3C3] px-4 py-2.5">
+        <p className="text-[12px] font-semibold text-[#8A5A00]">
+          {rows.length} request{rows.length === 1 ? " is" : "s are"} still with Procurement — this is
+          what they are and where each one stands.
+        </p>
+        <p className="mt-0.5 text-[11.5px] text-[#A0761F]">
+          A request reaches your Inbox when it is yours to decide.
+        </p>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[960px] border-collapse text-left">
+          <thead>
+            <tr>
+              <Th>PO</Th>
+              <Th>Material</Th>
+              <Th>Qty</Th>
+              <Th>From</Th>
+              <Th>Asked by</Th>
+              <Th>Est. cost</Th>
+              <Th>Status</Th>
+              <Th>Where it is</Th>
+            </tr>
+          </thead>
+          <tbody>
+            {ordered.map((r) => (
+              <tr key={r.id} className="border-b border-[#F3E3C3]/60 last:border-0">
+                <td className="px-4 py-2.5 text-[12px] font-medium text-[#41556B]">{poCode(r)}</td>
+                <td className="px-4 py-2.5">
+                  <p className="text-[12.5px] font-medium text-[#1B2432]">
+                    {shelfNames[String(r.sku || r.partName || "").trim().toLowerCase()] || r.partName}
+                  </p>
+                  <p className="text-[11px] text-[#8896A6]">
+                    {r.sku || r.category || "Part"}
+                    {r.note ? " · " + r.note : ""}
+                  </p>
+                </td>
+                <td className="px-4 py-2.5 text-[12px] text-[#41556B]">{r.quantity}</td>
+                <td className="px-4 py-2.5">
+                  <span
+                    className={
+                      "rounded-full px-2 py-0.5 text-[10.5px] font-semibold " +
+                      (sourceTone[r.source || "Store"] || "bg-[#EEF2F7] text-[#41556B]")
+                    }
+                  >
+                    {r.source || "Store"}
+                  </span>
+                </td>
+                <td className="px-4 py-2.5 text-[12px] text-[#41556B]">
+                  {r.requestedBy || "—"}
+                  <p className="text-[10.5px] text-[#8896A6]">{when(r.date)}</p>
+                </td>
+                <td className="px-4 py-2.5 text-[12px] text-[#41556B]">{money(r.unitPrice)}</td>
+                <td className="px-4 py-2.5">
+                  <span className={"rounded-full px-2 py-0.5 text-[10.5px] font-semibold " + statusTone(r.status)}>
+                    {r.status}
+                  </span>
+                </td>
+                <td className="px-4 py-2.5 text-[11.5px] leading-4 text-[#8A5A00]">{where(r)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
+function History({ rows, shelfNames }: { rows: Po[]; shelfNames: Record<string, string> }) {
+  if (!rows.length) {
+    return (
+      <p className="px-4 py-10 text-center text-[13px] text-[#6B7788]">
+        Nothing has been decided yet. Approvals, queries, receipts and rejections appear here with
+        the time they happened.
+      </p>
+    );
+  }
+  return (
+    <div className="overflow-x-auto">
+      <table className="w-full min-w-[1040px] border-collapse text-left">
+        <thead>
+          <tr>
+            <Th>PO</Th>
+            <Th>Part</Th>
+            <Th>Qty</Th>
+            <Th>From</Th>
+            <Th>Value</Th>
+            <Th>Status</Th>
+            <Th>Decision trail</Th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.map((r) => (
+            <tr key={r.id} className="border-b border-[#F2F5F8] last:border-0">
+              <td className="px-4 py-2.5 text-[12px] font-medium text-[#41556B]">{poCode(r)}</td>
+              <td className="px-4 py-2.5">
+                <p className="text-[12.5px] font-medium text-[#1B2432]">
+                  {shelfNames[String(r.sku || r.partName || "").trim().toLowerCase()] || r.partName}
+                </p>
+                <p className="text-[11px] text-[#8896A6]">{r.sku || r.category || "Part"}</p>
+              </td>
+              <td className="px-4 py-2.5 text-[12px] text-[#41556B]">{r.receivedQty ?? r.quantity}</td>
+              <td className="px-4 py-2.5">
+                <span
+                  className={
+                    "rounded-full px-2 py-0.5 text-[10.5px] font-semibold " +
+                    (sourceTone[r.source || "Store"] || "bg-[#EEF2F7] text-[#41556B]")
+                  }
+                >
+                  {r.source || "Store"}
+                </span>
+              </td>
+              <td className="px-4 py-2.5 text-[12px] text-[#41556B]">
+                {money(r.receivedUnitCost ?? r.unitPrice)}
+              </td>
+              <td className="px-4 py-2.5">
+                <span className={"rounded-full px-2 py-0.5 text-[10.5px] font-semibold " + statusTone(r.status)}>
+                  {r.status}
+                </span>
+              </td>
+              <td className="px-4 py-2.5">
+                <div className="space-y-0.5 text-[11px] leading-4">
+                  <p className="text-[#8896A6]">
+                    Asked {when(r.date)}
+                    {r.requestedBy ? ` · ${r.requestedBy}` : ""}
+                  </p>
+                  {r.submittedAt ? (
+                    <p className="text-[#8896A6]">
+                      Sent to TM {when(r.submittedAt)}
+                      {r.submittedBy ? ` · ${r.submittedBy}` : ""}
+                    </p>
+                  ) : null}
+                  {r.approvedAt ? (
+                    <p className="font-medium text-[#127A45]">
+                      Approved {when(r.approvedAt)}
+                      {r.approvedBy ? ` · ${r.approvedBy}` : ""}
+                      {r.decisionNote ? ` · ${r.decisionNote}` : ""}
+                    </p>
+                  ) : null}
+                  {r.status === "Queried" ? (
+                    <p className="font-medium text-[#B42318]">
+                      Queried {when(r.updatedAt)}
+                      {r.decisionNote ? ` · ${r.decisionNote}` : ""}
+                    </p>
+                  ) : null}
+                  {r.status === "Rejected" ? (
+                    <p className="font-medium text-[#B42318]">
+                      Rejected {when(r.updatedAt)}
+                      {r.decisionNote ? ` · ${r.decisionNote}` : ""}
+                    </p>
+                  ) : null}
+                  {r.receivedAt ? (
+                    <p className="text-[#41556B]">
+                      Received {when(r.receivedAt)}
+                      {r.receivedBy ? ` · ${r.receivedBy}` : ""}
+                    </p>
+                  ) : null}
                 </div>
               </td>
             </tr>
@@ -766,6 +1349,95 @@ function Field({ label, hint, children }: { label: string; hint?: string; childr
 
 const inputCls = "h-9 w-full rounded-lg border border-[#E2E8F0] px-3 text-[12.5px] text-[#1B2432] outline-none focus:border-[#1B2432]";
 
+/**
+ * A RECEIVED PRICE WAS KEYED WRONG (owner report, 30 Nov 2026: "the item I
+ * purchased with wrong price").
+ *
+ * Once a PO is received its price is what the shelf blends and the spend
+ * reports are built from, and the receive door refuses it a second time. This
+ * is the one correction the desk gets: restate what was really paid, say why,
+ * and let the API stamp the actor and the minute on the PO's own note.
+ */
+function CorrectCostModal({ po, onClose, onDone }: { po: Po; onClose: () => void; onDone: () => void }) {
+  const paid = Number(po.receivedUnitCost ?? po.unitPrice ?? 0);
+  const qty = Number(po.receivedQty ?? po.quantity ?? 0);
+  const [price, setPrice] = useState(paid > 0 ? String(paid) : "");
+  const [reason, setReason] = useState("");
+  const [busy, setBusy] = useState(false);
+  const next = Number(price || 0);
+  const moved = next > 0 && Math.abs(next - paid) >= 0.01;
+
+  const submit = async () => {
+    if (!Number.isFinite(next) || next <= 0) { toast.error("Enter the price actually paid per unit."); return; }
+    if (!reason.trim()) { toast.error("Say why the price is changing — the note is the audit trail."); return; }
+    setBusy(true);
+    try {
+      const done = await fetchApi<{ shelf?: { revalued: boolean; note: string } }>(`/procurement/${po.id}/correct-cost`, {
+        method: "POST",
+        body: JSON.stringify({ unitPrice: next, reason: reason.trim() }),
+      });
+      toast.success(`Price restated at ${money(next)} a unit${done?.shelf?.revalued ? " — the shelf follows" : ""}.`);
+      onDone();
+    } catch (e: any) {
+      toast.error(e?.message || "Could not correct that price.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      title={`Correct the price on ${poCode(po)}`}
+      subtitle={`${po.partName} × ${qty} · received ${when(po.receivedAt)}${po.receivedBy ? " by " + po.receivedBy : ""}`}
+      onClose={onClose}
+      footer={
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="text-[12px] text-[#41556B]">
+            {next > 0 ? `${money(next)} × ${qty} = ${money(next * qty)}` : "enter what was paid"}
+            {moved ? (
+              <>
+                <span className="mx-1.5 text-[#C7D0DA]">·</span>
+                <span className={next > paid ? "text-[#B25A00]" : "text-[#127A45]"}>
+                  {next > paid ? "+" : "−"}{money(Math.abs((next - paid) * qty))} against what was booked
+                </span>
+              </>
+            ) : null}
+          </p>
+          <div className="flex gap-2">
+            <button onClick={onClose} className="rounded-lg border border-[#E2E8F0] px-3 py-2 text-[12.5px] font-medium text-[#41556B]">Cancel</button>
+            <button onClick={submit} disabled={busy || !moved} className="rounded-lg bg-[#127A45] px-3.5 py-2 text-[12.5px] font-semibold text-white disabled:opacity-60">
+              {busy ? "Saving…" : "Restate the price"}
+            </button>
+          </div>
+        </div>
+      }
+    >
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <Field label="Booked price (₦)" hint="What the receipt says today.">
+          <input value={money(paid)} readOnly className={inputCls + " bg-[#F7F8FA] text-[#5A6B7F]"} />
+        </Field>
+        <Field label="Price actually paid (₦)" hint="Per unit, as the invoice reads.">
+          <input autoFocus value={price} onChange={(e) => setPrice(e.target.value)} inputMode="decimal" className={inputCls} />
+        </Field>
+      </div>
+      <div className="mt-3">
+        <Field label="Why it is changing" hint="Stored on the PO with your name and the minute.">
+          <textarea
+            value={reason}
+            onChange={(e) => setReason(e.target.value)}
+            rows={3}
+            className="w-full rounded-lg border border-[#E2E8F0] px-3 py-2 text-[12.5px] text-[#1B2432] outline-none focus:border-[#1B2432]"
+            placeholder="e.g. the 28 Nov receipt was keyed at ₦8,000; the vendor's invoice is ₦80,000 a unit"
+          />
+        </Field>
+      </div>
+      <p className="mt-3 rounded-lg bg-[#F7F8FA] px-3 py-2 text-[11.5px] leading-5 text-[#5A6B7F]">
+        Stock is not moved — the units stay landed. Where this PO's line still owns them the shelf's blend is restated too; where the line was deleted or re-booked elsewhere, only the PO's record changes.
+      </p>
+    </Modal>
+  );
+}
+
 function ReceiveModal({ po, vendors, onClose, onDone }: { po: Po; vendors: Vendor[]; onClose: () => void; onDone: () => void }) {
   const [name, setName] = useState(po.partName);
   const [sku, setSku] = useState(po.sku || "");
@@ -813,7 +1485,9 @@ function ReceiveModal({ po, vendors, onClose, onDone }: { po: Po; vendors: Vendo
     const costNum = Number(cost);
     if (!Number.isFinite(qtyNum) || qtyNum <= 0) { toast.error("Quantity received must be a positive number."); return; }
     if (!cost.trim() || !Number.isFinite(costNum) || costNum < 0) { toast.error("Enter what was paid per unit."); return; }
-    if (!files.length) { toast.error("Attach the receipt, invoice, waybill or bill of lading."); return; }
+    // PROOF OF PURCHASE IS OPTIONAL (owner word, 18 Nov 2026). The buying desk
+    // books what physically arrived; the invoice often follows by email days
+    // later, so a missing scan must not hold the shelf's stock hostage.
     setBusy(true);
     try {
       await fetchApi(`/procurement/${po.id}/receive`, {
@@ -841,7 +1515,7 @@ function ReceiveModal({ po, vendors, onClose, onDone }: { po: Po; vendors: Vendo
       footer={
         <div className="flex flex-wrap items-center justify-between gap-3">
           <p className="text-[12px] text-[#41556B]">
-            {files.length ? `${files.length} document${files.length === 1 ? "" : "s"} attached` : "Receipt required"}
+            {files.length ? `${files.length} document${files.length === 1 ? "" : "s"} attached` : "No receipt attached — optional"}
             <span className="mx-1.5 text-[#C7D0DA]">·</span>
             {total > 0 ? money(total) + " total" : "cost not entered"}
           </p>
@@ -875,7 +1549,9 @@ function ReceiveModal({ po, vendors, onClose, onDone }: { po: Po; vendors: Vendo
       <div className="mt-4 rounded-xl border border-[#E7ECF2] bg-[#FBFCFD] p-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            <p className="text-[12px] font-semibold text-[#1B2432]">Proof of purchase</p>
+            <p className="text-[12px] font-semibold text-[#1B2432]">
+              Proof of purchase <span className="font-normal text-[#8896A6]">(optional)</span>
+            </p>
             <p className="text-[11px] text-[#6B7788]">PDF, JPEG or PNG.</p>
           </div>
           <div className="flex items-center gap-2">
@@ -1106,7 +1782,8 @@ function RaiseModal({ items, vendors, onClose, onDone }: { items: Item[]; vendor
   const [qty, setQty] = useState("1");
   const [cost, setCost] = useState("");
   const [vendor, setVendor] = useState("");
-  const [askedBy, setAskedBy] = useState("");
+  // Opens on this person's own name, not the desk's shared login.
+  const [askedBy, setAskedBy] = useState(lastAskedBy());
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);
 
@@ -1144,6 +1821,7 @@ function RaiseModal({ items, vendors, onClose, onDone }: { items: Item[]; vendor
           note: note.trim() || null,
         }),
       });
+      rememberAskedBy(askedBy);
       toast.success(`${name} raised for ${source}.`);
       onDone();
       onClose();
@@ -1195,6 +1873,114 @@ function RaiseModal({ items, vendors, onClose, onDone }: { items: Item[]; vendor
         </Field>
         <Field label="Note" hint="Why it's needed, which truck, or the reference.">
           <input value={note} onChange={(e) => setNote(e.target.value)} className={inputCls} placeholder="Optional" />
+        </Field>
+      </div>
+    </Modal>
+  );
+}
+
+/**
+ * SEND THE SPEND UP — vendor, quoted unit cost, then the Transport Manager.
+ *
+ * The API refuses a submission without both: the TM approves an amount from a
+ * named supplier, not a blank. The quote is frozen there as the figure the
+ * later receipt is measured against.
+ */
+function SendToTmModal({
+  po,
+  vendors,
+  onClose,
+  onDone,
+}: {
+  po: Po;
+  vendors: Vendor[];
+  onClose: () => void;
+  onDone: () => void;
+}) {
+  const [vendor, setVendor] = useState(po.vendor || "");
+  const [price, setPrice] = useState(po.unitPrice != null ? String(po.unitPrice) : "");
+  const [note, setNote] = useState(po.note || "");
+  const [busy, setBusy] = useState(false);
+  const total = Number(price || 0) * Number(po.receivedQty ?? po.quantity ?? 0);
+
+  const submit = async () => {
+    const quoted = Number(price);
+    if (!vendor.trim()) {
+      toast.error("Name the vendor this part is bought from.");
+      return;
+    }
+    if (!Number.isFinite(quoted) || quoted <= 0) {
+      toast.error("Enter the quoted unit cost — the TM approves an amount, not a blank.");
+      return;
+    }
+    setBusy(true);
+    try {
+      await fetchApi(`/procurement/${po.id}/submit`, {
+        method: "POST",
+        body: JSON.stringify({ vendor: vendor.trim(), unitPrice: quoted, note }),
+      });
+      toast.success(`${poCode(po)} sent to the Transport Manager for approval.`);
+      onDone();
+    } catch (e: any) {
+      toast.error(e?.message || "Could not send that PO for approval.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Modal
+      title={`Send ${poCode(po)} to the Transport Manager`}
+      subtitle={`${po.partName} × ${po.receivedQty ?? po.quantity}`}
+      onClose={onClose}
+      footer={
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <p className="text-[12px] text-[#41556B]">
+            {total > 0 ? money(total) + " to approve" : "quote the unit cost"}
+          </p>
+          <div className="flex gap-2">
+            <button onClick={onClose} className="rounded-lg border border-[#E2E8F0] px-3 py-2 text-[12.5px] font-medium text-[#41556B]">Cancel</button>
+            <button onClick={submit} disabled={busy} className="rounded-lg bg-[#1B2432] px-3.5 py-2 text-[12.5px] font-semibold text-white disabled:opacity-60">
+              {busy ? "Sending…" : "Send for approval"}
+            </button>
+          </div>
+        </div>
+      }
+    >
+      <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <Field label="Vendor" hint="Who the part is bought from.">
+          <input
+            list="po-vendors"
+            value={vendor}
+            onChange={(e) => setVendor(e.target.value)}
+            className={inputCls}
+            placeholder="e.g. Dangote Spare Parts"
+          />
+          <datalist id="po-vendors">
+            {vendors.map((v) => (
+              <option key={v.id} value={v.name} />
+            ))}
+          </datalist>
+        </Field>
+        <Field label="Quoted unit cost (₦)" hint="The price agreed with the vendor.">
+          <input
+            value={price}
+            onChange={(e) => setPrice(e.target.value)}
+            inputMode="decimal"
+            className={inputCls}
+            placeholder="e.g. 18500"
+          />
+        </Field>
+      </div>
+      <div className="mt-3">
+        <Field label="Note for the Transport Manager">
+          <textarea
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            rows={3}
+            className={inputCls}
+            placeholder="Why this buy, or what the quote covers."
+          />
         </Field>
       </div>
     </Modal>

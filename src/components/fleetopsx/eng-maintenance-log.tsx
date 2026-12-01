@@ -22,8 +22,8 @@
  * answer instead of on a phone call nobody wrote down.
  */
 import { useNavigate } from "@tanstack/react-router";
-import { ChevronDown, ChevronRight, MessageSquare, Wrench } from "lucide-react";
-import { useMemo, useState } from "react";
+import { ChevronDown, ChevronRight, MessageSquare, Undo2, Wrench } from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { chatService } from "@/lib/fleetopsx/chat";
 import { formatTableDate } from "@/lib/fleetopsx/display-dates";
@@ -35,6 +35,7 @@ import type {
   WorkOrder,
 } from "@/lib/fleetopsx/types";
 import { cn } from "@/lib/utils";
+import { MaintenanceRequestHistory } from "@/components/fleetopsx/maintenance-request-history";
 
 /** The defect text written when a repair is closed with no fault on record. */
 const PLACEHOLDER_FAULT = "repair completed — no fault was logged on the job";
@@ -64,6 +65,9 @@ function daysBetween(from: string, to: string): number | null {
 
 type PartLine = { name: string; qty: number; value: number };
 
+/** Units the workshop handed back on a job, and what was credited for them. */
+type ReturnedLine = { name: string; qty: number; value: number };
+
 /** One closed job, with what the workshop did on it. */
 export type RepairRecord = {
   id: string;
@@ -81,11 +85,70 @@ export type RepairRecord = {
   days: number | null;
   parts: PartLine[];
   partsValue: number;
+  /** What came back to the store off this job — units and money credited. */
+  returnedParts: ReturnedLine[];
   cost: number;
   cancelled: boolean;
   /** Normalised defect wording — the key a repeat fault is counted on. */
   faultKey: string;
+  /** The job card the workshop filed — the log's own reference. */
+  jobCard: string;
+  /** Odometer read at the repair; null when the workshop never noted it. */
+  odometer: number | null;
+  diagnosis: string;
+  actionTaken: string;
+  category: string;
+  status: string;
+  reportedAt: string;
+  qaSignedOff: boolean;
+  qaBy: string;
+  qaAt: string;
 };
+
+/** A labelled line of the maintenance record. */
+function LogField({
+  label,
+  value,
+  tone,
+}: {
+  label: string;
+  value: string;
+  tone?: "ok" | "warn";
+}) {
+  return (
+    <p className="text-[#5C6470]">
+      <span className="text-[11px] font-semibold uppercase tracking-[0.4px] text-[#8E95A1]">
+        {label}:{" "}
+      </span>
+      <span
+        className={cn(
+          "text-[12.5px]",
+          tone === "ok"
+            ? "font-medium text-[#1D7A3C]"
+            : tone === "warn"
+              ? "text-[#B26A00]"
+              : "text-[#1B2432]",
+        )}
+      >
+        {value}
+      </span>
+    </p>
+  );
+}
+
+/** A full date and time — the log has to show when, not just which day. */
+function formatStamp(value?: string): string {
+  if (!value) return "—";
+  const at = new Date(value);
+  if (Number.isNaN(at.getTime())) return value;
+  return at.toLocaleString("en-NG", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+}
 
 const PERIODS = [
   { key: "7", label: "Last 7 days", days: 7 },
@@ -113,13 +176,27 @@ export function MaintenanceLog({
   const [query, setQuery] = useState("");
   const [openTruck, setOpenTruck] = useState<string | null>(null);
   const [openingChat, setOpeningChat] = useState<string | null>(null);
+  /** Two records share this tab: the closed job cards, and the requests behind them. */
+  const [view, setView] = useState<"repairs" | "history">("repairs");
 
   /** Every closed job, newest first, with its parts attached. */
   const records = useMemo<RepairRecord[]>(() => {
     const partsByJob = new Map<string, PartLine[]>();
+    const returnedByJob = new Map<string, ReturnedLine[]>();
     for (const r of requisitions) {
       const jobId = String(r.workOrder || "");
       if (!jobId) continue;
+      // A part walked back to the store stays on the job's record: the workshop
+      // gave it up, and the truck was credited for it.
+      if (Number(r.returnedQty ?? 0) > 0) {
+        const back = returnedByJob.get(jobId) ?? [];
+        back.push({
+          name: String(r.part || "").trim(),
+          qty: Number(r.returnedQty ?? 0),
+          value: Number(r.returnedValue ?? 0),
+        });
+        returnedByJob.set(jobId, back);
+      }
       const qty = Number(r.releasedQty ?? r.quantity ?? 0) || 0;
       const unit = Number(r.unitCost ?? 0) || 0;
       const value =
@@ -151,8 +228,19 @@ export function MaintenanceLog({
           days: daysBetween(startedAt, completedAt),
           parts,
           partsValue: parts.reduce((sum, p) => sum + p.value, 0),
+          returnedParts: returnedByJob.get(o.id) ?? [],
           cost: Number(o.cost || 0) || 0,
           cancelled: o.status === "Cancelled",
+          jobCard: o.id,
+          odometer: typeof o.odometer === "number" && o.odometer > 0 ? o.odometer : null,
+          diagnosis: String(o.diagnosis || "").trim(),
+          actionTaken: String(o.actionTaken || "").trim(),
+          category: String(o.category || "General").trim(),
+          status: o.status,
+          reportedAt: o.reportedAt || "",
+          qaSignedOff: o.qaSignedOff === true,
+          qaBy: String(o.qaBy || "").trim(),
+          qaAt: String(o.qaAt || ""),
           // A repeat fault is the same named fault coming back. The placeholder
           // written when a truck was signed off with nothing logged is not a
           // fault, so two such records must never read as "it came back".
@@ -163,6 +251,18 @@ export function MaintenanceLog({
       })
       .sort((a, b) => String(b.completedAt).localeCompare(String(a.completedAt)));
   }, [orders, requisitions]);
+
+  /**
+   * A LOG WITH NOTHING CLOSED OPENS ON THE HISTORY THAT DOES EXIST.
+   *
+   * The tab used to open on an empty card that said no repair had ever been
+   * closed — true, but no use to a desk that had handed over 677 parts against
+   * real trucks. It opens on the request history instead, and the repair half is
+   * one click away.
+   */
+  useEffect(() => {
+    if (!records.length && requisitions.length > 0) setView("history");
+  }, [records.length, requisitions.length]);
 
   const cutoff = useMemo(() => {
     const days = PERIODS.find((p) => p.key === period)?.days ?? 0;
@@ -287,38 +387,65 @@ export function MaintenanceLog({
           <div>
             <h3 className="text-[16px] font-semibold text-[#1B2432]">Maintenance Log</h3>
             <p className="mt-0.5 text-[12.5px] text-[#8E95A1]">
-              Every repair closed on the fleet, read by truck — when it was fixed, what was done,
-              what it cost, and how often it has come back
+              Two records, one window: the repairs closed on the fleet, and every part the workshop
+              asked the store for — by truck, with the date, what it was worth and who issued it
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex flex-wrap gap-1.5">
-              {PERIODS.map((p) => (
-                <button
-                  key={p.key}
-                  type="button"
-                  onClick={() => setPeriod(p.key)}
-                  className={cn(
-                    "h-8 rounded-md border px-2.5 text-[12.5px] font-medium",
-                    period === p.key
-                      ? "border-[#1B2432] bg-[#1B2432] text-white"
-                      : "border-[#E2E5E9] bg-white text-[#5C6470] hover:text-[#1B2432]",
-                  )}
-                >
-                  {p.label}
-                </button>
-              ))}
-            </div>
-            <input
-              value={query}
-              onChange={(e) => setQuery(e.target.value)}
-              aria-label="Search the maintenance log"
-              placeholder="Search plate or fault"
-              className="h-8 w-[190px] rounded-md border border-[#E2E5E9] bg-white px-2.5 text-[12.5px] text-[#1B2432] outline-none placeholder:text-[#A6ADB8] focus:border-[#1B2432]"
-            />
+            {/* The history keeps its own search and period, drawn on its sheet. */}
+            {view === "repairs" ? (
+              <>
+                <div className="flex flex-wrap gap-1.5">
+                  {PERIODS.map((p) => (
+                    <button
+                      key={p.key}
+                      type="button"
+                      onClick={() => setPeriod(p.key)}
+                      className={cn(
+                        "h-8 rounded-md border px-2.5 text-[12.5px] font-medium",
+                        period === p.key
+                          ? "border-[#1B2432] bg-[#1B2432] text-white"
+                          : "border-[#E2E5E9] bg-white text-[#5C6470] hover:text-[#1B2432]",
+                      )}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+                <input
+                  value={query}
+                  onChange={(e) => setQuery(e.target.value)}
+                  aria-label="Search the maintenance log"
+                  placeholder="Search plate or fault"
+                  className="h-8 w-[190px] rounded-md border border-[#E2E5E9] bg-white px-2.5 text-[12.5px] text-[#1B2432] outline-none placeholder:text-[#A6ADB8] focus:border-[#1B2432]"
+                />
+              </>
+            ) : null}
           </div>
         </div>
 
+        <div className="mt-3 flex flex-wrap items-center gap-1.5 rounded-md bg-[#F2F4F7] p-1">
+          {(
+            [
+              ["repairs", "Repairs closed"],
+              ["history", "Request history"],
+            ] as const
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setView(key)}
+              className={cn(
+                "rounded px-2.5 py-1 text-[12.5px] font-medium",
+                view === key ? "bg-[#1B2432] text-white" : "text-[#5C6470] hover:text-[#1B2432]",
+              )}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+
+        {view === "repairs" ? (
         <div className="mt-3 grid grid-cols-2 gap-3 lg:grid-cols-4">
           {(
             [
@@ -341,7 +468,8 @@ export function MaintenanceLog({
             </div>
           ))}
         </div>
-        {totals.repeats > 0 ? (
+        ) : null}
+        {view === "repairs" && totals.repeats > 0 ? (
           <p className="mt-2 rounded-md bg-[#FDF6EC] px-3 py-2 text-[12px] text-[#B26A00]">
             {totals.repeats} fault{totals.repeats === 1 ? "" : "s"} came back more than once in
             this period — the truck was repaired, the cause was not found.
@@ -349,7 +477,9 @@ export function MaintenanceLog({
         ) : null}
       </div>
 
-      {trucks.length === 0 ? (
+      {view === "history" ? (
+        <MaintenanceRequestHistory requisitions={requisitions} />
+      ) : trucks.length === 0 ? (
         <div className="rounded-[10px] border border-[#E2E5E9] bg-white px-4 py-10 text-center">
           <p className="text-[14px] font-medium text-[#1B2432]">
             {records.length === 0
@@ -358,7 +488,7 @@ export function MaintenanceLog({
           </p>
           <p className="mx-auto mt-1 max-w-[460px] text-[12.5px] text-[#8E95A1]">
             {records.length === 0
-              ? "A truck enters this log the moment its job is signed off with Ready to Go — that is the record of what was done, by whom, and how long it stood."
+              ? "This half of the log is built from job cards signed off Ready to Go, and none has been closed yet — the repairs on this fleet were done against parts requests. Open Request history above: every part asked for, by truck, with the date, the value and who issued it."
               : "Widen the period, or clear the search, to see the rest of the fleet's history."}
           </p>
         </div>
@@ -420,30 +550,74 @@ export function MaintenanceLog({
                       <div key={r.id} className="px-4 py-3">
                         <div className="flex flex-wrap items-baseline justify-between gap-2">
                           <p className="text-[13.5px] font-medium text-[#1B2432]">
-                            {r.defect || "Passed inspection — nothing to repair"}
-                          </p>
-                          <p className="text-[12px] text-[#5C6470]">
-                            {r.cancelled ? "Cancelled " : "Closed "}
-                            {formatTableDate(r.completedAt)}
-                            {r.days !== null ? ` · ${r.days} day${r.days === 1 ? "" : "s"} in` : ""}
-                          </p>
-                        </div>
-                        <div className="mt-1 flex flex-wrap gap-x-4 gap-y-0.5 text-[12px] text-[#5C6470]">
-                          {r.severity ? <span>Severity: {r.severity}</span> : null}
-                          {r.mechanic ? (
-                            <span>
-                              Work done by: <span className="text-[#1B2432]">{r.mechanic}</span>
+                            Job Card{" "}
+                            <span className="font-mono text-[12.5px]">
+                              #{r.jobCard.slice(-8).toUpperCase()}
                             </span>
-                          ) : null}
-                          {r.inspectedBy ? <span>Inspected by: {r.inspectedBy}</span> : null}
-                          {r.cost > 0 ? <span>Labour/external: {naira(r.cost)}</span> : null}
-                        </div>
-                        {r.notes ? (
-                          <p className="mt-1.5 rounded-md bg-[#F7F8FA] px-2.5 py-1.5 text-[12px] text-[#344256]">
-                            <span className="font-medium text-[#5C6470]">What was done: </span>
-                            {r.notes}
+                            {" · "}
+                            {r.rawReg || "—"}
                           </p>
-                        ) : null}
+                          <span
+                            className={cn(
+                              "rounded-full px-2 py-0.5 text-[11px] font-semibold",
+                              r.cancelled
+                                ? "bg-[#E2E5E9] text-[#5C6470]"
+                                : "bg-[#34C759]/15 text-[#1D7A3C]",
+                            )}
+                          >
+                            {r.cancelled ? "Cancelled" : r.status}
+                          </span>
+                        </div>
+                        <div className="mt-2 grid grid-cols-1 gap-x-6 gap-y-1 sm:grid-cols-2">
+                          <LogField
+                            label="Reported issue"
+                            value={r.defect || "Passed inspection — nothing to repair"}
+                          />
+                          <LogField
+                            label="Odometer reading"
+                            value={
+                              r.odometer === null
+                                ? "Not recorded"
+                                : `${r.odometer.toLocaleString("en-NG")} km`
+                            }
+                          />
+                          <LogField
+                            label="Mechanic's diagnosis"
+                            value={r.diagnosis || "Not recorded"}
+                          />
+                          <LogField
+                            label="Action taken"
+                            value={r.actionTaken || r.notes || "Not recorded"}
+                          />
+                          <LogField label="Maintenance type" value={r.category} />
+                          <LogField label="Work done by" value={r.mechanic || "—"} />
+                          {r.severity ? <LogField label="Severity" value={r.severity} /> : null}
+                          <LogField label="Check-in" value={formatStamp(r.reportedAt)} />
+                          <LogField label="Repair start" value={formatStamp(r.startedAt)} />
+                          <LogField label="Completion" value={formatStamp(r.completedAt)} />
+                          <LogField
+                            label="Downtime"
+                            value={
+                              r.days === null
+                                ? "—"
+                                : `${r.days} day${r.days === 1 ? "" : "s"}`
+                            }
+                          />
+                          {r.cost > 0 ? (
+                            <LogField label="Labour / external" value={naira(r.cost)} />
+                          ) : null}
+                          <LogField
+                            label="Final QA sign-off"
+                            value={
+                              r.qaSignedOff
+                                ? `${r.qaBy || r.inspectedBy || "Engineering"}${
+                                    r.qaAt ? ` · ${formatStamp(r.qaAt)}` : ""
+                                  }`
+                                : "Not signed"
+                            }
+                            tone={r.qaSignedOff ? "ok" : "warn"}
+                          />
+                        </div>
                         {r.parts.length > 0 ? (
                           <p className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[12px] text-[#5C6470]">
                             <Wrench className="size-3.5 text-[#8E95A1]" />
@@ -459,6 +633,21 @@ export function MaintenanceLog({
                         ) : (
                           <p className="mt-1.5 text-[12px] text-[#A6ADB8]">No parts drawn on this job.</p>
                         )}
+                        {r.returnedParts.length > 0 ? (
+                          <p className="mt-1.5 flex flex-wrap items-center gap-1.5 text-[12px]">
+                            <Undo2 className="size-3.5 text-[#0F8A4A]" />
+                            <span className="font-medium text-[#0F8A4A]">
+                              Returned to store:
+                            </span>
+                            {r.returnedParts.map((p, i) => (
+                              <span key={`${r.id}-back-${p.name}-${i}`} className="text-[#1B2432]">
+                                {p.name} ×{p.qty}
+                                {p.value > 0 ? ` (${naira(p.value)} credited)` : ""}
+                                {i < r.returnedParts.length - 1 ? "," : ""}
+                              </span>
+                            ))}
+                          </p>
+                        ) : null}
                       </div>
                     ))}
                   </div>

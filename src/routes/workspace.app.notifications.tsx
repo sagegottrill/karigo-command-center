@@ -138,7 +138,9 @@ function NotificationsPage() {
     const needle = query.trim().toLowerCase();
     if (!needle) return items;
     return items.filter((n) =>
-      `${n.title} ${n.body} ${n.refLabel ?? ""} ${moduleOf(n)}`.toLowerCase().includes(needle),
+      `${n.title} ${n.body} ${n.senderName ?? ""} ${n.refLabel ?? ""} ${moduleOf(n)}`
+        .toLowerCase()
+        .includes(needle),
     );
   }, [items, query]);
 
@@ -238,6 +240,11 @@ function NotificationsPage() {
   }
 
   /** Rows naming one of this reader's roles, and how many of those are unread. */
+  // "Needs me" is the OPEN queue, not everything ever addressed to this seat —
+  // actionAll counted read rows too (205 on a desk with 9 actually waiting).
+  // THE QUEUE, NOT THE UNREAD PART OF IT (18 Nov 2026): the chip used to count
+  // only the unread action rows while the list under it returned every action
+  // row, so the number and the page never agreed.
   const myQueueTotal = summary?.actionAll ?? summary?.action ?? 0;
   const myQueueUnread = summary?.action ?? 0;
 
@@ -290,7 +297,7 @@ function NotificationsPage() {
               // Counts are the SIZE of each list, so a chip never promises a
               // different number from the page it opens.
               { id: "all" as Scope, label: "Everything", count: summary?.total ?? 0 },
-              { id: "mine" as Scope, label: "Needs me", count: myQueueTotal },
+              { id: "mine" as Scope, label: "Action required", count: myQueueTotal },
               { id: "unread" as Scope, label: "Unread", count: summary?.unread ?? 0 },
             ] as const
           ).map((scopeOption) => (
@@ -484,6 +491,13 @@ function NotificationsPage() {
                     <p className="text-[13px] leading-5 text-[#5C6470]">{row.body}</p>
                   ) : null}
 
+                  {/* Who sent it — stored on the announcement by the API. */}
+                  {row.senderName ? (
+                    <p className="text-[11.5px] font-medium tracking-[0.2px] text-[#5C6470]">
+                      From {row.senderName}
+                    </p>
+                  ) : null}
+
                   <div className="flex flex-wrap items-center gap-2">
                     {target.record ? (
                       <span className="rounded border border-[#E2E5E9] px-1.5 py-0.5 text-[11px] font-semibold tracking-[0.4px] text-[#1B2432]">
@@ -492,6 +506,7 @@ function NotificationsPage() {
                     ) : null}
                     <Link
                       to={target.to}
+                      search={target.search}
                       className="text-[12px] font-medium text-[#2463EB] hover:underline"
                     >
                       {target.label} →

@@ -4,10 +4,12 @@ import {
   ArrowLeft,
   ArrowLeftRight,
   Bell,
+  Fuel,
   LayoutDashboard,
   LogOut,
   MoreVertical,
   PackageCheck,
+  PackageSearch,
   Truck,
 } from "lucide-react";
 import { useEffect, useState, type ReactNode } from "react";
@@ -84,10 +86,10 @@ export function PartnerPortalShell({ children }: { children: ReactNode }) {
     void notificationService
       .getUnreadCount()
       .then((count) => {
-        if (!cancelled) setUnread(count);
+        if (!cancelled && count !== null) setUnread(count);
       })
       .catch(() => {
-        if (!cancelled) setUnread(0);
+        /* a failed poll keeps the last count — it is not "nothing waiting" */
       });
     return () => {
       cancelled = true;
@@ -98,8 +100,10 @@ export function PartnerPortalShell({ children }: { children: ReactNode }) {
   useAutoRefresh(() => {
     void notificationService
       .getUnreadCount()
-      .then(setUnread)
-      .catch(() => setUnread(0));
+      .then((count) => {
+        if (count !== null) setUnread(count);
+      })
+      .catch(() => {});
   });
 
   const handleLogout = () => {
@@ -112,9 +116,13 @@ export function PartnerPortalShell({ children }: { children: ReactNode }) {
     pathname.includes("/dashboard") ||
     (!pathname.endsWith("/request") &&
       !pathname.includes("/login") &&
+      !pathname.includes("/fuel") &&
+      !pathname.endsWith("/store") &&
       !loadingSiteActive &&
       pathname.includes("/customer-portal/"));
   const requestActive = pathname.endsWith("/request");
+  const fuelActive = pathname.endsWith("/fuel");
+  const storeActive = pathname.endsWith("/store");
   // A yard-only account has no dashboard to go back to — the board IS its home.
   const showBack =
     !yardOnly && !pathname.includes("/dashboard") && !pathname.includes("/login");
@@ -160,6 +168,30 @@ export function PartnerPortalShell({ children }: { children: ReactNode }) {
                 >
                   <Truck className="size-4 text-white" strokeWidth={1.5} />
                   <span className="text-[14px] tracking-[0.4px] text-white">New Request</span>
+                </Link>
+                {/* The partner's own diesel: asked here, authorised by the
+                    Transport Manager, dispensed at our desk. */}
+                <Link
+                  to="/workspace/customer-portal/fuel"
+                  className={cn(
+                    "flex h-8 items-center gap-2 rounded p-2",
+                    fuelActive ? "bg-[#ED351D]" : "hover:bg-white/5",
+                  )}
+                >
+                  <Fuel className="size-4 text-white" strokeWidth={1.5} />
+                  <span className="text-[14px] tracking-[0.4px] text-white">Diesel Request</span>
+                </Link>
+                {/* Spare parts, lubricants and tyres off our own shelf: the TM
+                    approves, the store hands over on a delivery note. */}
+                <Link
+                  to="/workspace/customer-portal/store"
+                  className={cn(
+                    "flex h-8 items-center gap-2 rounded p-2",
+                    storeActive ? "bg-[#ED351D]" : "hover:bg-white/5",
+                  )}
+                >
+                  <PackageSearch className="size-4 text-white" strokeWidth={1.5} />
+                  <span className="text-[14px] tracking-[0.4px] text-white">Store Request</span>
                 </Link>
               </>
             ) : (
@@ -333,6 +365,34 @@ export function PartnerPortalShell({ children }: { children: ReactNode }) {
               <Truck className="size-5" strokeWidth={1.5} />
               <span className="text-[10px] font-medium">New Request</span>
               {requestActive ? (
+                <span className="absolute bottom-1 h-0.5 w-8 rounded bg-white" />
+              ) : null}
+            </Link>
+          )}
+          {yardOnly ? null : (
+            <Link
+              to="/workspace/customer-portal/fuel"
+              className={cn(
+                "relative flex flex-1 flex-col items-center justify-center gap-0.5",
+                fuelActive ? "text-white" : "text-white/50",
+              )}
+            >
+              <Fuel className="size-5" strokeWidth={1.5} />
+              <span className="text-[10px] font-medium">Diesel</span>
+              {fuelActive ? <span className="absolute bottom-1 h-0.5 w-8 rounded bg-white" /> : null}
+            </Link>
+          )}
+          {yardOnly ? null : (
+            <Link
+              to="/workspace/customer-portal/store"
+              className={cn(
+                "relative flex flex-1 flex-col items-center justify-center gap-0.5",
+                storeActive ? "text-white" : "text-white/50",
+              )}
+            >
+              <PackageSearch className="size-5" strokeWidth={1.5} />
+              <span className="text-[10px] font-medium">Store</span>
+              {storeActive ? (
                 <span className="absolute bottom-1 h-0.5 w-8 rounded bg-white" />
               ) : null}
             </Link>

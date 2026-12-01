@@ -10,6 +10,7 @@ import { RecordDetailsModal } from "@/components/fleetopsx/record-details-modal"
 import { RowActionMenu, type RowMenuItem } from "@/components/fleetopsx/row-action-menu";
 import { formatDateLines } from "@/lib/fleetopsx/display-dates";
 import { displayHeadCap } from "@/lib/fleetopsx/display-ids";
+import { matchesFields } from "@/lib/fleetopsx/search-match";
 import {
   ENGINEERING_ACCESS_ROLES,
   TRUCK_RANK,
@@ -135,8 +136,15 @@ function TruckAvailability() {
     const q = query.trim().toLowerCase();
     return heads
       .filter((h) => filter === "All" || h.status === filter)
+      // A truck code is matched as a code (see matchesFields): P092 finds P092,
+      // never a row whose text merely contains those characters.
       .filter(
-        (h) => !q || `${truckLabel(h)} ${h.make} ${h.type} ${h.status}`.toLowerCase().includes(q),
+        (h) =>
+          !q ||
+          matchesFields(
+            [truckLabel(h), h.make, h.type, h.status, displayHeadCap(h), h.number, h.registration],
+            query,
+          ),
       )
       .sort((a, b) => {
         const rank = (TRUCK_RANK[a.status] ?? 9) - (TRUCK_RANK[b.status] ?? 9);

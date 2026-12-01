@@ -161,7 +161,13 @@ export function PartnerLiveMap({ trip, checkpoints }: { trip: Trip; checkpoints:
         if (!pos) continue;
         L.marker(pos, { icon: pin("#F99E1F") })
           .addTo(layers)
-          .bindTooltip(`${cp.location} • ${new Date(cp.at).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}`, { direction: "top" });
+          .bindTooltip(
+            // The pin names its author like every other checkpoint list; a
+            // checkpoint written before authors were stamped shows time only.
+            `${cp.location} • ${new Date(cp.at).toLocaleString("en-GB", { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })}` +
+              ((cp.loggedBy || "").trim() ? ` • logged by ${(cp.loggedBy || "").trim()}` : ""),
+            { direction: "top" },
+          );
       }
 
       // Truck marker (moves with latest data)

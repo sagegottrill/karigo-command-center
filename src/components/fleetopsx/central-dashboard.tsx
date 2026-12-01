@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   BarChart3,
@@ -77,6 +77,8 @@ import {
   type SecTrip,
 } from "@/lib/fleetopsx/dashboard-departments";
 import { buildFuelOversight, type FuelLedgerRow } from "@/lib/fleetopsx/dashboard-fuel";
+// The one diesel today/month rule — the wall uses the same function.
+import { dieselWindows as dieselWindowsFor } from "@/lib/fleetopsx/wall-stats";
 import {
   buildPartsOversight,
   type MovementRow,
@@ -123,7 +125,17 @@ import type {
   WorkOrder,
   ProcurementRequest,
 } from "@/lib/fleetopsx/types";
-import { DashboardLiveMap } from "./dashboard-live-map";
+/*
+ * THE MAP IS NOT ON THE CRITICAL PATH.
+ *
+ * DashboardLiveMap pulls the whole MapLibre engine (~1 MB of JS and its 83 KB
+ * stylesheet) into the dashboard's first paint, competing with the cards the
+ * Transport Manager actually came for. Loaded on demand, the board paints first
+ * and the map arrives behind a quiet placeholder.
+ */
+const DashboardLiveMap = lazy(() =>
+  import("./dashboard-live-map").then((m) => ({ default: m.DashboardLiveMap })),
+);
 import { LiveMetricTile, TileCostColumns, TileDetailRows } from "./live-metric-tile";
 import {
   AuditDialog,
@@ -497,11 +509,23 @@ export function CentralDashboard({ data }: { data: OverviewData }) {
   const drill = useDrill();
 
   // Client-only clock: a server timestamp mismatches the browser on hydration.
+  //
+  // It ticks on the MINUTE, not the second. `clock` is a dependency of the day
+  // figures, the diesel windows and the activity counts, so a per-second tick
+  // recomputed and repainted the whole board once a second — the flicker the
+  // TM sees — for a seconds digit the bar never prints.
   useEffect(() => {
     const tick = () => setClock(new Date());
     tick();
-    const id = window.setInterval(tick, 1000);
-    return () => window.clearInterval(id);
+    let interval: number | undefined;
+    const start = window.setTimeout(() => {
+      tick();
+      interval = window.setInterval(tick, 60_000);
+    }, 60_000 - (Date.now() % 60_000));
+    return () => {
+      window.clearTimeout(start);
+      if (interval) window.clearInterval(interval);
+    };
   }, []);
 
   useEffect(() => {
@@ -525,8 +549,15 @@ export function CentralDashboard({ data }: { data: OverviewData }) {
         });
     };
 
+    /*
+     * The route above has ALREADY read /dashboard/overview and handed the rows
+     * to us as `data` — `live` is seeded from exactly that. Re-reading it on
+     * mount asked the API for the same 1.8 MB a second time. The first refresh
+     * therefore skips the overview and picks it up on the next tick.
+     */
+    let primed = false;
     const refresh = () => {
-      void dashboardService
+      if (primed) void dashboardService
         .getOverview()
         .then((o) => {
           if (cancelled) return;
@@ -636,6 +667,7 @@ export function CentralDashboard({ data }: { data: OverviewData }) {
 
     refreshRef.current = refresh;
     refresh();
+    primed = true;
     const id = window.setInterval(refresh, 10_000);
     const onVisible = () => {
       if (document.visibilityState === "visible") refresh();
@@ -670,32 +702,15 @@ export function CentralDashboard({ data }: { data: OverviewData }) {
    * the Live Operations band needs both figures whatever window the board is
    * switched to, so each is computed from the pump's own ledgers against a fixed
    * window instead of reusing the picker's range.
+   *
+   * The rule itself lives in wall-stats (both doors, Diesel only, the yard's
+   * Lagos day and month) so this band and the wall cannot print two figures for
+   * the same diesel.
    */
-  const dieselWindows = useMemo(() => {
-    const now = clock ?? new Date();
-    const dayFrom = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
-    const monthFrom = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
-    let dayLitres = 0;
-    let dayCost = 0;
-    let monthLitres = 0;
-    let monthCost = 0;
-    const consider = (at: string | Date | null | undefined, fuelType: string, quantity: number, amount: number) => {
-      if (fuelType !== "Diesel") return;
-      const stamp = new Date(String(at ?? "")).getTime();
-      if (!Number.isFinite(stamp)) return;
-      if (stamp >= monthFrom.getTime()) {
-        monthLitres += quantity;
-        monthCost += amount;
-        if (stamp >= dayFrom.getTime()) {
-          dayLitres += quantity;
-          dayCost += amount;
-        }
-      }
-    };
-    for (const pour of deskPours) consider(pour.dispensedAt ?? pour.createdAt, pour.fuelType, Number(pour.quantity ?? 0), Number(pour.amount ?? 0));
-    for (const d of disbursals) consider(d.createdAt, d.fuelType, Number(d.quantity ?? 0), Number(d.amount ?? 0));
-    return { dayLitres, dayCost, monthLitres, monthCost };
-  }, [deskPours, disbursals, clock]);
+  const dieselWindows = useMemo(
+    () => dieselWindowsFor(deskPours, disbursals, clock ?? new Date()),
+    [deskPours, disbursals, clock],
+  );
 
   /** From/To are local date strings (YYYY-MM-DD) from the picker's inputs. */
   const selectPeriod = (next: PeriodKind) => {
@@ -931,10 +946,17 @@ export function CentralDashboard({ data }: { data: OverviewData }) {
     let indirectBattery = 0;
     let indirectRim = 0;
     for (const m of movements) {
-      if ((m as any).kind !== "Issue") continue;
+      const kind = (m as any).kind;
+      const isReturn = kind === "Return";
+      if (kind !== "Issue" && !isReturn) continue;
       if (!inPeriod((m as any).actedAt, range)) continue;
-      const value = Math.abs(Number((m as any).value ?? 0));
-      switch (classifyStoreLine(`${(m as any).itemName ?? ""} ${(m as any).sku ?? ""}`)) {
+      // A return is an issue undone: the units are back on the shelf and the
+      // truck has been credited, so it is subtracted from the same component
+      // instead of being added to it.
+      const value = (isReturn ? -1 : 1) * Math.abs(Number((m as any).value ?? 0));
+      switch (// The bucket stored on the movement decides; the name is only the
+        // fallback for rows written before the store started recording it.
+        classifyStoreLine(`${(m as any).costCategory ?? ""} ${(m as any).itemName ?? ""} ${(m as any).sku ?? ""}`)) {
         case "Tyres":
           indirectTyres += value;
           break;
@@ -951,7 +973,7 @@ export function CentralDashboard({ data }: { data: OverviewData }) {
           indirectSpares += value;
       }
       indirectParts += value;
-      indirectPartsUnits += Math.abs(Number((m as any).quantity ?? 0));
+      indirectPartsUnits += (isReturn ? -1 : 1) * Math.abs(Number((m as any).quantity ?? 0));
     }
     // "Other" — the expense ledger's non-trip rows (police claims, insurance,
     // medical), the seventh component of indirect cost. The same rows the
@@ -1165,11 +1187,12 @@ export function CentralDashboard({ data }: { data: OverviewData }) {
             requests: fuelAsks,
             prices: fuelPrices,
             fuelRecords,
+            pours: deskPours,
             range,
             now: clock,
           })
         : null,
-    [live.trips, tanks, restocks, disbursals, fuelAsks, fuelPrices, fuelRecords, clock, range],
+    [live.trips, tanks, restocks, disbursals, fuelAsks, fuelPrices, fuelRecords, deskPours, clock, range],
   );
 
   /**
@@ -1333,6 +1356,8 @@ export function CentralDashboard({ data }: { data: OverviewData }) {
     "In transit": "purple",
     Completed: "blue",
     Declined: "red",
+    // Withdrawn by the partner — visible as its own word, not a decline.
+    Deleted: "grey",
   };
 
   const requestPill = (trip: Trip) => {
@@ -2038,24 +2063,39 @@ export function CentralDashboard({ data }: { data: OverviewData }) {
         side padding, 19px title, 13px chips, chips in plain white with no pill
         chrome of their own.
       */}
-      <section className="rounded-[6px] bg-[#1B2432] px-3 py-[11px]">
+      {/*
+        FROZEN LIKE A SPREADSHEET HEADER (owner word, 14 Nov 2026). The band
+        stays put while the board scrolls under it, so the clock, today's
+        activity and the diesel figures are readable at any depth. The offset
+        clears the app header above it (66px on desktop, 56px on the mobile
+        chrome) instead of sliding underneath it.
+      */}
+      <section className="sticky top-[61px] z-20 rounded-[6px] bg-[#1B2432] px-3 py-[11px] shadow-[0px_6px_16px_rgba(12,12,13,0.12)] md:top-[66px]">
         <div className="flex flex-col gap-3 lg:flex-row lg:items-start lg:justify-between">
           <div className="min-w-0">
             <h1 className="text-[19px] font-semibold leading-[22px] text-white">
               Live Operations Dashboard
             </h1>
-            <div className="mt-1.5 flex flex-wrap items-center gap-3">
-              <span className="inline-flex items-center gap-1.5 text-[13px] font-medium leading-[18px] text-white">
-                <Clock className="size-[15px] text-white" strokeWidth={1.9} />
+            {/*
+              A FIXED SET OF ROWS. These figures change all day, and one wider
+              number (7,180 → 77,446 litres, 8 → 10 raised) used to re-flow the
+              wrapped row and shove the whole board down under it. The chips sit
+              in fixed grid cells and never wrap inside themselves, and the
+              digits are tabular, so a new figure changes the text and nothing
+              else: no chip jumps to a second line, the band keeps its height.
+            */}
+            <div className="mt-1.5 grid grid-cols-1 gap-x-4 gap-y-1 text-[13px] font-medium leading-[18px] tabular-nums text-white md:grid-cols-[max-content_max-content_max-content]">
+              <span className="inline-flex min-w-0 items-center gap-1.5 whitespace-nowrap">
+                <Clock className="size-[15px] shrink-0 text-white" strokeWidth={1.9} />
                 {clock ? formatClockTime(clock) : "--:--"}
               </span>
-              <span className="inline-flex items-center gap-1.5 text-[13px] font-medium leading-[18px] text-white">
-                <CalendarDays className="size-[15px] text-white" strokeWidth={1.9} />
+              <span className="inline-flex min-w-0 items-center gap-1.5 whitespace-nowrap">
+                <CalendarDays className="size-[15px] shrink-0 text-white" strokeWidth={1.9} />
                 {clock ? formatDayLabel(clock) : "—"}
               </span>
               {activity ? (
-                <span className="inline-flex items-center gap-1.5 text-[13px] font-medium leading-[18px] text-white">
-                  <ClipboardList className="size-[15px] text-white" strokeWidth={1.9} />
+                <span className="inline-flex min-w-0 items-center gap-1.5 whitespace-nowrap">
+                  <ClipboardList className="size-[15px] shrink-0 text-white" strokeWidth={1.9} />
                   {range.prefix}: {activity.requests} raised · {activity.dispatched} dispatched ·{" "}
                   {activity.declined} declined
                 </span>
@@ -2065,8 +2105,11 @@ export function CentralDashboard({ data }: { data: OverviewData }) {
                 visible) — what the pump actually poured, straight from the
                 desk ledgers, whatever window the board is switched to.
               */}
-              <span className="inline-flex items-center gap-1.5 text-[13px] font-medium leading-[18px] text-white">
-                <Fuel className="size-[15px] text-white" strokeWidth={1.9} />
+              {/* Its own row, always: the meeting requires today's and the
+                  month's litres in full, so it never competes for space with
+                  the chips above it and never needs clipping. */}
+              <span className="inline-flex min-w-0 items-center gap-1.5 whitespace-nowrap md:col-span-3">
+                <Fuel className="size-[15px] shrink-0 text-white" strokeWidth={1.9} />
                 Diesel today: {dieselWindows.dayLitres.toLocaleString("en-NG")} L ({formatMoney(dieselWindows.dayCost)}) · this month:{" "}
                 {dieselWindows.monthLitres.toLocaleString("en-NG")} L ({formatMoney(dieselWindows.monthCost)})
               </span>
@@ -2834,7 +2877,13 @@ export function CentralDashboard({ data }: { data: OverviewData }) {
           </div>
 
           <div className="mt-4">
-            <DashboardLiveMap trips={mapTrips} />
+            <Suspense
+              fallback={
+                <div className="h-[320px] w-full animate-pulse rounded-[10px] border border-[#E4E6EA] bg-[#F7F8FA]" />
+              }
+            >
+              <DashboardLiveMap trips={mapTrips} />
+            </Suspense>
           </div>
         </div>
       </section>

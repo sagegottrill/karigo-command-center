@@ -13,6 +13,8 @@ import { PrismaClient } from '@prisma/client';
 dotenv.config();
 const API = 'http://127.0.0.1:3001/api';
 const prisma = new PrismaClient();
+// Fixture cleanup: any notification this run produced is test data too.
+const TEST_STARTED = new Date();
 const PLATE = `TESTETA${Date.now().toString().slice(-4)}`;
 
 const mint = (id, role, name) =>
@@ -67,5 +69,6 @@ try {
 } finally {
   if (id) await prisma.truck.delete({ where: { id } }).catch(() => {});
   console.log('cleaned up', PLATE);
+  await prisma.notification.deleteMany({ where: { createdAt: { gte: TEST_STARTED } } }).catch(() => {});
   await prisma.$disconnect();
 }

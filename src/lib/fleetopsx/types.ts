@@ -42,6 +42,8 @@ export interface Company {
 export type RoleKey =
   | "Platform Admin"
   | "Transport Manager"
+  // The MD's boardroom seat — the widescreen wall, read-only.
+  | "Fleet Director"
   | "Fleet Operations"
   | "Engineering"
   | "Parts & Store"
@@ -253,12 +255,28 @@ export interface Trip {
     lubricantApprovedLitres?: number;
     lubricantApprovedBy?: string;
     lubricantApprovedAt?: string;
+    /**
+     * The draws the fuel desk poured against this dispatch's truck after it was
+     * raised (written by the pump, one line per draw). Present only when the
+     * truck actually drew — an empty sheet means no diesel was drawn, not zero.
+     */
+    fuelDraws?: {
+      ref: string;
+      fuelType: string;
+      litres: number;
+      cost: number;
+      plate?: string;
+      at?: string;
+      by?: string;
+    }[];
   };
   status: TripStatus;
   /** When the request was submitted (backend createdAt). */
   createdAt?: string;
   /** When the TM gave final approval and the truck was dispatched. */
   dispatchedAt?: string | null;
+  /** When Fleet Ops sent this request into the Transport Manager's queue. */
+  tmRequestedAt?: string | null;
   /**
    * The Transport Manager's estimated dispatch date (YYYY-MM-DD) — what the
    * board shows until Security logs the real gate departure.
@@ -347,11 +365,31 @@ export interface FuelRequest {
   fuelType: string;
   quantity: number;
   source: "Walk-In Sale" | "Internal Use";
+  /**
+   * Stamped by the API: the account that raised this draw is a PARTNER's own
+   * portal login. A partner's draw is stored as `source: "Internal Use"` (it is
+   * a draw on the yard's tank), so `source` cannot tell a client's request from
+   * the store's — this flag is what every screen must read instead.
+   */
+  raisedByPartner?: boolean;
+  /**
+   * Stamped by the API: this Requested draw is the STORE's own and is sitting
+   * with the Head of Engineering. Operations, the workshop and the gate go
+   * straight to the Transport Manager, so they carry `false`.
+   */
+  awaitingEngineering?: boolean;
   requestedBy: string;
   /** The partner / company / department the fuel is for, or null when it is our own draw. */
   requestedFor: string | null;
   purpose: string | null;
   plateNumber: string | null;
+  /** Stamped by the API: the cab number, and cap + plate in one label. */
+  capNumber?: string | null;
+  truckLabel?: string | null;
+  /** When the Transport Manager first saw the draw — a partner's edit window
+   *  closes at that moment. */
+  seenBy?: string | null;
+  seenAt?: string | null;
   note: string | null;
   /** Requested → HOE Approved (engineering draws) → Authorized (TM) → Dispensed. */
   status: "Requested" | "HOE Approved" | "Authorized" | "Dispensed" | "Declined";
@@ -427,6 +465,16 @@ export interface WorkOrder {
    * other field on the job can give.
    */
   estimatedReadyAt: string;
+  /** Odometer read at the repair — absent on jobs signed off before it was captured. */
+  odometer?: number;
+  /** The mechanic's diagnosis of the fault. */
+  diagnosis?: string;
+  /** What was actually done about it. */
+  actionTaken?: string;
+  /** Final QA sign-off, stamped by the server when a repair closes. */
+  qaSignedOff?: boolean;
+  qaBy?: string;
+  qaAt?: string;
 }
 
 export interface InventoryItem {
@@ -436,7 +484,21 @@ export interface InventoryItem {
   category: string;
   stock: number;
   reorderLevel: number;
+  /** The line's cost — the blended (WAC) price every board and ledger reads. */
   unitCost: number;
+  /**
+   * CURRENT WAC (18 Nov 2026): the weighted average of everything ever paid for
+   * the line. It values the storehouse and it is what a requisition charges a
+   * truck. Equal to unitCost on every write; stated separately because that is
+   * the word the buying desk and Accounts use.
+   */
+  currentWac?: number;
+  /**
+   * LAST PURCHASE PRICE (18 Nov 2026): what the most recent delivery cost. A new
+   * purchase order pre-fills from this, so the Transport Manager budgets at
+   * today's market price rather than an older blended average.
+   */
+  lastPurchasePrice?: number;
   location: string;
   /** The vendor this line is normally bought from. */
   supplier: string;
@@ -452,7 +514,12 @@ export interface InventoryItem {
  * unit came from, what was paid for it, which truck drew it out, and who
  * recorded the change.
  */
-export type InventoryMovementKind = "Purchase" | "Issue" | "Adjustment" | "Write-off";
+export type InventoryMovementKind =
+  | "Purchase"
+  | "Issue"
+  | "Return"
+  | "Adjustment"
+  | "Write-off";
 
 export interface InventoryMovement {
   id: ID;
@@ -483,6 +550,8 @@ export interface InventoryRequisition {
   part: string;
   /** The store item this part is drawn from, when the request named one. */
   itemId: string;
+  /** That item's shelf code (SKU), stamped by the API — the same code the store picks by. */
+  itemSku?: string | null;
   quantity: number;
   /**
    * The part's price at REQUEST time. Snapshotted rather than looked up, so a
@@ -522,9 +591,18 @@ export interface InventoryRequisition {
   description: string;
   /** Truck Head | Truck Tail | Workshop — what the request is for. */
   targetType: string;
+  /**
+   * RECEIVED BY — the person in the workshop who collects the parts, written on
+   * the store's request. Not the engineering receipt (`receivedBy` below) and
+   * not the store's own name: this is who the paper says the parts are for.
+   */
+  recipient?: string | null;
   /** The Head of Engineering's stamp when the request passes HOE review. */
   reviewedBy: string;
   reviewedAt: string | null;
+  /** The Transport Manager's authorization of the spend — name and its stamp. */
+  tmApprovedBy: string;
+  tmApprovedAt: string | null;
   date: string;
   /** When the ticket was handed to the store floor / paused for procurement. */
   handoffAt: string | null;
@@ -536,14 +614,48 @@ export interface InventoryRequisition {
   releasedQty: number | null;
   /** releasedQty × weighted-average unit cost — posted to the truck's file. */
   releasedValue: number | null;
+  /** Units the workshop walked back to the store, unused. */
+  returnedQty: number;
+  /** What those units were worth — credited back off the truck. */
+  returnedValue: number;
+  /** Who took the part back in at the store. */
+  returnedBy?: string | null;
+  returnedAt?: string | null;
+  /** The truck's cap number from the register (P068), sent by the API. */
+  capNumber?: string | null;
+  /** The pair every screen should print: "P068 (GGE90YK)". */
+  truckLabel?: string;
 }
 
 export interface ProcurementRequest {
   id: ID;
   partName: string;
   quantity: number;
-  linkedId: ID; // WO or TruckReg
-  status: "Requested" | "Sourcing" | "Procured";
+  linkedId: ID; // WO, TruckReg, a shelf SKU or a generated PO number
+  /**
+   * The buy's place in the chain: with the buying desk (Requested), with the
+   * Transport Manager (Awaiting TM Approval), bought (Approved), delivery held
+   * for his receipt (Awaiting Receipt Approval), on the shelf (Procured), or
+   * declined (Rejected).
+   */
+  status:
+    | "Draft"
+    | "Requested"
+    | "Sourcing"
+    | "Queried"
+    | "Awaiting TM Approval"
+    | "Approved"
+    | "Awaiting Receipt Approval"
+    | "Procured"
+    | "Rejected";
+  /** The truck the parts are for — the store names it once per request. */
+  truckReg?: string | null;
+  /** Why the buying desk declined it, or the Transport Manager queried it. */
+  decisionNote?: string | null;
+  /** Which desk asked: Store | Engineering | TM | Procurement. */
+  source?: string | null;
+  /** PO-APPROVAL-GATE: the quote the TM approved, frozen at submission. */
+  quotedUnitCost?: number | null;
   date: string;
   /** "Part" (workshop store) or "Fuel" (a tank restock PO the TM raised). */
   kind?: "Part" | "Fuel";
@@ -555,6 +667,10 @@ export interface ProcurementRequest {
   note?: string | null;
   /** Who raised the buy on the store's behalf. */
   requestedBy?: string | null;
+  /** The shelf line being bought, when the request came off the store book. */
+  sku?: string | null;
+  category?: string | null;
+  itemId?: ID | null;
 }
 
 export type ExpenseStatus = "Pending" | "Approved" | "Disbursed" | "Rejected" | "Clarification";
@@ -610,8 +726,16 @@ export interface Notification {
   refLabel?: string | null;
   /** True only when ONE OF THE READER'S OWN ROLES must act on this row. */
   actionRequired?: boolean;
+  /**
+   * On the oversight lane only: is the decision behind this row STILL WAITING?
+   * False once the record it names has moved on (approved, handed over,
+   * closed) — the row is then history, and the bell leaves it to the centre.
+   */
+  open?: boolean;
   /** The roles that must act — the server's own record of who owns the row. */
   actionRoles?: string[];
+  /** Who sent an announcement — stamped by the server on the row itself. */
+  senderName?: string | null;
   /** When it landed. `time` is the human word the API writes, this is the fact. */
   createdAt?: string;
 }
@@ -623,6 +747,15 @@ export interface Notification {
 export interface NotificationSummary {
   total: number;
   unread: number;
+  /**
+   * What `unread` counts. 'decisions' = the oversight seat's own queue (only
+   * rows naming it in actionRoles); 'news' = its decisions plus today's news.
+   * The bell labels the number with this, so a 3 is understood as three
+   * approvals and not as three unread truck-status notes.
+   */
+  bellMode?: "decisions" | "news";
+  /** Everything unread in scope — what the notification centre still holds. */
+  backlog?: number;
   /** Unread rows whose action roles include one of the reader's own. */
   action: number;
   /** Every row whose action roles include one of the reader's own, read or not. */

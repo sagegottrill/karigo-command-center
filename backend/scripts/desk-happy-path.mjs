@@ -20,6 +20,8 @@ import { PrismaClient } from '@prisma/client';
 
 const API = 'http://127.0.0.1:3001';
 const prisma = new PrismaClient();
+// Fixture cleanup: any notification this run produced is test data too.
+const TEST_STARTED = new Date();
 const GHOST = '00000000-0000-4000-8000-00000000dead';
 
 const seat = async (role, email) => {
@@ -115,5 +117,6 @@ await run('read their sites', partner, 'allowed', 'GET', '/api/partner-sites', u
 
 console.log('\n' + (problems.length ? `${problems.length} PROBLEM(S)` : 'both edges hold: every desk can work, every partner door is shut'));
 for (const p of problems) console.log(' - ' + p);
+await prisma.notification.deleteMany({ where: { createdAt: { gte: TEST_STARTED } } }).catch(() => {});
 await prisma.$disconnect();
 process.exit(problems.length ? 1 : 0);

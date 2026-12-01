@@ -15,6 +15,7 @@ import { Printer } from "lucide-react";
 import { ExportMenu } from "@/components/fleetopsx/export-menu";
 import { csvCell } from "@/lib/fleetopsx/csv";
 import { toInternalUiStatus } from "@/lib/fleetopsx/status-buckets";
+import { fuelDrawsLitres, fuelDrawsTotal } from "@/lib/fleetopsx/direct-costs";
 
 function formatMoney(n: number) {
   return new Intl.NumberFormat("en-NG", {
@@ -82,7 +83,10 @@ function expenseTotal(trip: Trip, hideTmPricing = false) {
   // TM's document reads a total smaller than its own line items.
   const own = allowanceTotal(trip);
   if (typeof own !== "number") return undefined;
-  return own + (trip.directCosts?.lubricantCost ?? 0);
+  const costs = trip.directCosts;
+  // The fuel desk's draws are a direct cost of the haul, so they belong in the
+  // total the rows above it add up to.
+  return own + (costs?.lubricantCost ?? 0) + fuelDrawsTotal(costs ?? {});
 }
 
 export function dispatchFields(
@@ -121,6 +125,10 @@ export function dispatchFields(
     : undefined;
   const driverLabel = displayDriverAssigned(driver, trip.driverName || driver?.name);
   const costs = trip.directCosts;
+  // The pump's own line for this dispatch, read once and reused by the sheet
+  // and by anything that prints it.
+  const drawLitres = fuelDrawsLitres(costs ?? {});
+  const drawTotal = fuelDrawsTotal(costs ?? {});
   const total = expenseTotal(trip, hideTmPricing);
   const money = (n: number) => formatMoney(n);
   return {
@@ -162,6 +170,16 @@ export function dispatchFields(
           { label: "Transit Road Tickets", value: money(costs.ticket) },
           { label: "Extra Allowance", value: money(costs.extraAllowance) },
           { label: "Bonus", value: money(costs.bonus ?? 0) },
+          // The diesel the fuel desk poured into this truck after it was raised,
+          // so the manager can see WHY the direct cost moved (17 Nov 2026).
+          ...(!hideTmPricing && drawLitres > 0
+            ? [
+                {
+                  label: `Diesel drawn (fuel desk) — ${drawLitres} L`,
+                  value: money(drawTotal),
+                },
+              ]
+            : []),
           { label: "Lubricant", value: costs.lubricantType },
           // TM printout must show the priced fuel: litres and its cost.
           ...(typeof costs.lubricantQuantity === "number" && costs.lubricantQuantity > 0
@@ -318,6 +336,8 @@ export function DispatchDetailsModal({
   // Fleet Ops enters litres; the TM prices them. Hide every rate-derived number.
   const hideTmPricing = !canSeeTmPricing(authService.getRoles());
   const costs = trip.directCosts;
+  const drawLitres = fuelDrawsLitres(costs ?? {});
+  const drawTotal = fuelDrawsTotal(costs ?? {});
   const total = expenseTotal(trip, hideTmPricing);
   const hasCustomer = Boolean(customerName || trip.dropoff || sites.length > 0 || trip.pickup);
   const hasVehicle = Boolean(
@@ -417,6 +437,12 @@ export function DispatchDetailsModal({
                   <DetailRow label="Transit Road Tickets:" value={formatMoney(costs.ticket)} />
                   <DetailRow label="Extra Allowance:" value={formatMoney(costs.extraAllowance)} />
                   <DetailRow label="Bonus:" value={formatMoney(costs.bonus ?? 0)} />
+                  {!hideTmPricing && drawLitres > 0 && (
+                    <DetailRow
+                      label={`Diesel drawn (fuel desk) — ${drawLitres} L:`}
+                      value={formatMoney(drawTotal)}
+                    />
+                  )}
                   <DetailRow label="Lubricant:" value={costs.lubricantType} />
                   {typeof costs.lubricantQuantity === "number" && costs.lubricantQuantity > 0 && (
                     <DetailRow

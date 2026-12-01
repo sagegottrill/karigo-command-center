@@ -15,6 +15,11 @@ const ALLOWED = [
   "Lubricant Operations",
   "Inventory",
   "Fuel Manager",
+  // The FIELD OPS rail keeps its Notifications item on this board — the desk
+  // that answers the draws they raise. Their role was missing here, so the
+  // link opened Unauthorized and they never saw the reply.
+  "Fleet Field Ops",
+  "Fleet Field Operations",
   "Transport Manager",
   "Platform Admin",
 ];

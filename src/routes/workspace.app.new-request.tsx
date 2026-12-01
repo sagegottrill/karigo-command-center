@@ -123,7 +123,7 @@ function TransportManagerNewRequest() {
       );
       if (newlyAdded.length) setSavedSites((prev) => [...prev, ...newlyAdded]);
 
-      await orderService.submitCustomerOrder({
+      const createdRequest: any = await orderService.submitCustomerOrder({
         // The partner name the queue, the company filter and the CSV all read.
         customer: INTERNAL_REQUEST_COMPANY,
         customerConsignee: customerConsignee.trim(),
@@ -149,6 +149,11 @@ function TransportManagerNewRequest() {
           audience: "Transport Manager,Fleet Operations,Platform Admin",
           actionRoles: ["Transport Manager"],
           eventKey: "request.internal",
+          // The request that was just raised: the bell follows this record, so
+          // the ask stops counting the moment the Transport Manager approves it
+          // (a row with no refId could never be resolved, and sat in his queue
+          // as work for ever).
+          refId: createdRequest?.id ? String(createdRequest.id) : undefined,
           refLabel: customerConsignee.trim(),
         })
         .catch(() => {});

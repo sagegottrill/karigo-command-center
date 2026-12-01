@@ -24,6 +24,7 @@ import {
 } from "@/components/fleetopsx/store-portal";
 import { FigmaEmptyState, FigmaLoadingState } from "@/components/fleetopsx/figma-empty-state";
 import { authService, formatNairaFull, inventoryService } from "@/lib/fleetopsx/services";
+import { lastAskedBy, rememberAskedBy } from "@/lib/fleetopsx/asked-by";
 import type { InventoryItem } from "@/lib/fleetopsx/types";
 import { cn } from "@/lib/utils";
 
@@ -865,7 +866,8 @@ function RestockPartInventoryModal({
 }) {
   const [quantity, setQuantity] = useState("");
   const [unitCost, setUnitCost] = useState(item.unitCost ? String(item.unitCost) : "");
-  const [loggedBy, setLoggedBy] = useState(currentUserName());
+  // The desk shares one login; this remembers the storeman's own name.
+  const [loggedBy, setLoggedBy] = useState(lastAskedBy());
   const [busy, setBusy] = useState(false);
 
   const qty = Number(quantity) || 0;
@@ -893,6 +895,7 @@ function RestockPartInventoryModal({
         note: `Restock logged by ${loggedBy || "store"}`,
         reference: loggedBy || "store desk",
       });
+      rememberAskedBy(loggedBy);
       await onDone();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "The restock did not post.");

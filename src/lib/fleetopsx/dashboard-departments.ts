@@ -467,6 +467,10 @@ export function buildEngineeringOversight(
   const partsByKey = new Map<string, { value: number; jobs: number; label: string }>();
   for (const requisition of requisitions) {
     if (requisition.status !== "Released" || !requisition.releasedValue) continue;
+    // A part walked back to the store is money the truck did not spend: only
+    // the value still out with the workshop stays charged to it.
+    const netValue = Number(requisition.releasedValue) - Number(requisition.returnedValue ?? 0);
+    if (!(netValue > 0)) continue;
     const key = keyOf(requisition.truckReg);
     if (!key) continue;
     const current = partsByKey.get(key) ?? {
@@ -474,7 +478,7 @@ export function buildEngineeringOversight(
       jobs: 0,
       label: String(requisition.truckReg || key),
     };
-    current.value += Number(requisition.releasedValue);
+    current.value += netValue;
     current.jobs += 1;
     partsByKey.set(key, current);
   }

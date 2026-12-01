@@ -21,6 +21,22 @@ export function looksLikeUuid(value: string | null | undefined): boolean {
   return UUID_RE.test(value.trim());
 }
 
+/**
+ * A PO's name on every screen: its own buying reference, or — when the row only
+ * carries a group uuid — a code cut from its own id.
+ *
+ * ONE helper, because the boards disagreed: the buying board printed
+ * `SP0310` (the linked reference), while the store, the inventory list and the
+ * TM's print sheet printed `PO-` + six characters of the id. The same buy wore
+ * two different numbers depending on who opened it. The id-derived code uses
+ * eight characters so two rows cannot share a prefix by accident.
+ */
+export function poReference(po: { id: string; linkedId?: string | null }): string {
+  const ref = String(po.linkedId ?? "").trim();
+  if (ref && !looksLikeUuid(ref)) return ref;
+  return `PO-${String(po.id).replace(/[^0-9a-zA-Z]/g, "").slice(0, 8).toUpperCase()}`;
+}
+
 /** Prefer human codes (P002, B001, REQ-01311); drop UUIDs. */
 export function humanCode(...candidates: Array<string | null | undefined>): string {
   for (const c of candidates) {

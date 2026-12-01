@@ -57,7 +57,7 @@ function AccountTypePage() {
         
         <div className="mt-auto">
           <p className="text-[11.41px] font-[400] leading-normal text-white/70 uppercase tracking-[0.4px]">
-            {(tenantName || "PETROLINE").toUpperCase()} FLEET OPERATION PORTAL | POWERED BY FLEETOPSX
+            {(tenantName || "PETROLINE").toUpperCase()} FLEET OPERATION PORTAL | POWERED BY FORAH TECHNOLOGY
           </p>
         </div>
       </div>
@@ -148,7 +148,7 @@ function AccountTypePage() {
           <div className="w-full h-[1px] bg-[#e2e5e9]" />
           
           <p className="text-[11.41px] font-[400] leading-normal text-[#5c6470] tracking-[0.4px] text-center w-full uppercase">
-            POWERED BY FLEETOPSX
+            POWERED BY FORAH TECHNOLOGY
           </p>
         </div>
       </div>

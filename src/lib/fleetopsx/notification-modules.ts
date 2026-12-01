@@ -147,6 +147,8 @@ const DISPATCH_DETAIL_ROLES = [
  */
 export function notificationTarget(row: Notification): {
   to: string;
+  /** Route search for the destination (e.g. which tank draw to highlight). */
+  search?: Record<string, string>;
   label: string;
   record: string | null;
   opensRecord: boolean;
@@ -178,8 +180,28 @@ export function notificationTarget(row: Notification): {
     };
   }
 
+  /*
+   * A TANK DRAW IS NOT A DISPATCH (18 Nov 2026).
+   *
+   * `fuel.*` rows carry a draw id, and the dispatch branch below sent the reader
+   * to /workspace/app/active-dispatch/<draw id> — a dispatch page that has no
+   * such dispatch, and no authorise control anywhere on it. That is how the
+   * Transport Manager was told "a validated draw needs your authorisation" and
+   * landed somewhere he could do nothing. A draw opens the tank board, naming
+   * the row so the card highlights it.
+   */
+  if (/^fuel\./.test(String(row.eventKey || "")) && row.refId) {
+    return {
+      to: "/workspace/app/lubricant",
+      search: { draw: String(row.refId) },
+      label: "Open draw",
+      record,
+      opensRecord: true,
+    };
+  }
+
   const opensRecordFamily =
-    /^(dispatch|tracking|fuel|gate)\./.test(String(row.eventKey || "")) ||
+    /^(dispatch|tracking|gate)\./.test(String(row.eventKey || "")) ||
     /^DIS-/i.test(record || "");
   const allowed = roles.some((role: string) => DISPATCH_DETAIL_ROLES.includes(role));
 

@@ -51,6 +51,14 @@ export interface LubricantStock {
   minLevel: number;
   unit: string;
   low: boolean;
+  /**
+   * The tank's BLENDED price per litre (weighted average cost, 18 Nov 2026) —
+   * every priced delivery averaged against what the tank still held. Dispensing
+   * snapshots it onto the draw, so a later tanker never re-prices a past pour.
+   */
+  wac?: number;
+  /** Volume × blended price: what the fuel sitting in the tank is worth. */
+  valuation?: number;
   updatedAt: string;
 }
 
@@ -62,6 +70,10 @@ export interface LubricantRestock {
   loggedBy: string;
   /** What the delivery cost per litre, when the buyer recorded it. */
   unitCost?: number | null;
+  /** The tank's volume and blend BEFORE this delivery, and the blend it left. */
+  previousQuantity?: number | null;
+  previousWac?: number | null;
+  newWac?: number | null;
   createdAt: string;
 }
 
@@ -95,6 +107,16 @@ const RELEASED_STATUSES = [
   "Returning",
   "Delayed",
   "Completed",
+  // THE TWO FIELD ENDINGS (18 Nov 2026). A run the Transport Manager closes
+  // off the gate lands on one of these words instead of "Completed" — the load
+  // went back to the partner, or the yard took the truck back. Both are
+  // finished runs in `status-buckets.ts`, yet neither was on this list, so the
+  // money they cost vanished from every screen that gates on the release:
+  // three ₦82,500 of ALREADY-PAID vouchers disappeared from the manager's
+  // voucher register while the Accounts ledger still held them. A run that
+  // physically ended was cleared by the same approval as a "Completed" one.
+  "Returned to Customer",
+  "Returned to Fleet Ops",
 ];
 
 /** The status test alone — for callers holding only the trip's status word. */
@@ -167,10 +189,10 @@ export interface LubricantDisbursalRow extends LubricantTripRow {
   /** The authority in force when it was pumped, if there was one. */
   approval?: LubricantApproval | null;
   /**
-   * The Transport Manager's review of this entry — carried on the SAME `status`
-   * the base row already declares (the trip's status is on `trip`): Pending
-   * until he endorses it, Declined when he flags it. The department's ledger
-   * records the pour; this records whether the money's owner accepted it.
+   * The pour's own state, carried on the `status` the base row declares (the
+   * trip's status is on `trip`): Approved when the desk writes it — the pour is
+   * priced from the TM's rate and capped by his release, so there is nothing
+   * left to endorse — and Declined only if he later flags a wrong entry.
    */
   reviewedBy?: string | null;
   reviewedAt?: string | null;

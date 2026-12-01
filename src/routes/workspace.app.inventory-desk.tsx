@@ -8,7 +8,11 @@ import { SignaturePad } from "@/components/fleetopsx/signature-pad";
 import { formatDateLines } from "@/lib/fleetopsx/display-dates";
 import { displayHeadCap } from "@/lib/fleetopsx/display-ids";
 import { printCollectionNote } from "@/lib/fleetopsx/collection-note";
-import { ENGINEERING_ACCESS_ROLES, truckLabel } from "@/lib/fleetopsx/engineering-helpers";
+import {
+  ENGINEERING_ACCESS_ROLES,
+  assetLabel,
+  truckLabel,
+} from "@/lib/fleetopsx/engineering-helpers";
 import { isStorekeeper } from "@/lib/fleetopsx/admin-departments";
 import {
   authService,
@@ -17,7 +21,12 @@ import {
   formatNairaFull,
   inventoryService,
 } from "@/lib/fleetopsx/services";
-import type { InventoryItem, InventoryRequisition, TruckHead } from "@/lib/fleetopsx/types";
+import type {
+  InventoryItem,
+  InventoryRequisition,
+  TruckHead,
+  TruckTail,
+} from "@/lib/fleetopsx/types";
 import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/workspace/app/inventory-desk")({
@@ -74,6 +83,7 @@ function InventoryDesk() {
   const [handoffs, setHandoffs] = useState<InventoryRequisition[]>([]);
   const [items, setItems] = useState<InventoryItem[]>([]);
   const [heads, setHeads] = useState<TruckHead[]>([]);
+  const [tails, setTails] = useState<TruckTail[]>([]);
   const [loading, setLoading] = useState(true);
   const [query, setQuery] = useState("");
   const [canWork, setCanWork] = useState(false);
@@ -92,10 +102,12 @@ function InventoryDesk() {
       inventoryService.handoffs().catch(() => [] as InventoryRequisition[]),
       inventoryService.list().catch(() => [] as InventoryItem[]),
       fleetService.listHeads().catch(() => [] as TruckHead[]),
-    ]).then(([queue, store, fleet]) => {
+      fleetService.listTails().catch(() => [] as TruckTail[]),
+    ]).then(([queue, store, fleet, tailRows]) => {
       setHandoffs(queue);
       setItems(store);
       setHeads(fleet);
+      setTails(tailRows);
     });
   }, []);
 
@@ -174,9 +186,10 @@ function InventoryDesk() {
           signing.workOrder || `PRT-${signing.id.replace(/[^0-9a-zA-Z]/g, "").slice(0, 6).toUpperCase()}`,
         issuedAt: new Date().toISOString(),
         issuedBy: authService.getCurrentUser()?.name || "Store officer",
-        collectedBy: signing.mechanic,
-        truck: signing.truckReg,
-        description: signing.description || signing.reason,
+        // Never the requester/mechanic: that is this side of the counter. A note
+        // with no named collector prints a blank line rather than a wrong name.
+        collectedBy: signing.recipient || "",
+        truck: assetLabel(signing.truckReg, signing.targetType, heads, tails),
         signature,
         lines: [
           {
@@ -222,7 +235,9 @@ function InventoryDesk() {
     try {
       const updated = await inventoryService.purchase(item.id, {
         qty,
-        unitPrice: Number(intake.unitPrice) || item.unitCost,
+        // Silence is silence: an unpriced delivery lands the units at the blend
+        // and leaves the line's market price alone.
+        unitPrice: Number(intake.unitPrice) || 0,
         vendor: (intake.vendor ?? "").trim(),
         reference: (intake.invoice ?? "").trim(),
         note: intake.note ?? "",

@@ -1,6 +1,6 @@
 import { authService } from "@/lib/fleetopsx/services";
 import { displayHeadCap } from "@/lib/fleetopsx/display-ids";
-import type { TruckHead, WorkOrder, WorkOrderStatus } from "@/lib/fleetopsx/types";
+import type { TruckHead, TruckTail, WorkOrder, WorkOrderStatus } from "@/lib/fleetopsx/types";
 
 /**
  * Shared by every Engineering & Maintenance page (Work Orders, Truck
@@ -43,9 +43,42 @@ export const ENGINEERING_ACCESS_ROLES = [...ENGINEERING_OWNER_ROLES, "Transport 
  */
 export const ENGINEERING_MANAGER_ROLES = ["Head of Engineering", "Engineering Manager"];
 
+/**
+ * THE DESK THAT AUTHORIZES A REQUEST — stated ONCE, like the server's copy.
+ *
+ * The parts/lubricant chain is raise → HOE validates → Transport Manager
+ * authorizes the spend → store executes. This list is the authorization step
+ * and nothing else. It used to be retyped on each screen ("Transport Manager",
+ * "Platform Admin") so a screen could authorize what another refused; screens
+ * now ask this helper, and the API asks `canAuthorizeRequest` for the same rule.
+ */
+export const REQUEST_AUTHORIZE_ROLES = ["Transport Manager", "Platform Admin"];
+
+export function rolesCanAuthorizeRequests() {
+  if (typeof window === "undefined") return false;
+  return authService.getRoles().some((r: any) => REQUEST_AUTHORIZE_ROLES.includes(r));
+}
+
 export function isEngineeringManager() {
   if (typeof window === "undefined") return false;
   return authService.getRoles().some((r: any) => ENGINEERING_MANAGER_ROLES.includes(r));
+}
+
+/**
+ * Who may REVIEW what Engineering raised — validate the parts group or the
+ * tank draw, or decline it with a reason.
+ *
+ * The department's managers, plus the Platform Admin as the department's
+ * supervisor — exactly the server's `isEngineeringReviewer`. The Transport
+ * Manager is NOT here: he authorises what the review has cleared, and offering
+ * him both controls turned the two-step chain into one hand. Screens ask this
+ * helper so the button and the API cannot disagree.
+ */
+export const ENGINEERING_REVIEW_ROLES = [...ENGINEERING_MANAGER_ROLES, "Platform Admin"];
+
+export function rolesCanReviewEngineering() {
+  if (typeof window === "undefined") return false;
+  return authService.getRoles().some((r: any) => ENGINEERING_REVIEW_ROLES.includes(r));
 }
 
 /**
@@ -86,19 +119,17 @@ export function rolesCanWorkOnTrucks() {
 /**
  * Who may put a returning truck through a check-up.
  *
- * Checking a truck in at the gate is the DEPARTMENT's core work, not oversight-
- * only: the workshop and the yard crew walk the truck, and the department's own
- * managers (Head of Engineering, Engineering Manager) sign a check-up too — the
- * Head IS maintenance, and he has no other way to file the defect the truck came
- * back with. The Transport Manager is deliberately absent: he used to be handed
- * an Inspect button on all 43 returning trucks and the server accepted his
- * verdict — oversight reads the result, it does not produce one.
+ * Walking a returning truck is the SHOP FLOOR's work. The Head of Engineering
+ * oversees the workshop — he decides what gets fixed and when the truck is
+ * ready — but inspecting the vehicle itself is not his job, so he is not in
+ * this list and the Check-up Queue is not shown on his portal. The Transport
+ * Manager stays absent for the same reason: oversight reads the verdict, it
+ * does not produce one.
  */
 export const ENGINEERING_INSPECT_ROLES = [
   "Engineering",
   "Engineering & Maintenance",
   "Engineering and Maintenance",
-  "Head of Engineering",
   "Engineering Manager",
   "Fleet Field Ops",
   "Fleet Field Operations",
@@ -202,6 +233,79 @@ export function headKeys(head: TruckHead) {
       .toLowerCase(),
     head: [head.capNumber, head.number].filter(Boolean).map((v) => String(v).trim().toLowerCase()),
   };
+}
+/**
+ * THE TRUCK A TICKET IS FOR — resolved from whatever the row stored.
+ *
+ * Requests carry the plate ("MUS10XB"), legacy rows a cap label
+ * ("P073 (APP857YL)") and fuel rows a cap alone. Every shape resolves back to
+ * the registry head, so a card can name the truck the yard knows it by — cap
+ * number first, plate in brackets — instead of a bare plate nobody can place.
+ */
+export function resolveTruckHead(
+  reg: string | null | undefined,
+  heads: TruckHead[],
+): TruckHead | undefined {
+  const raw = String(reg ?? "").trim();
+  if (!raw || /^workshop$/i.test(raw)) return undefined;
+  const { plate, head } = workOrderKeys({ truckReg: raw } as WorkOrder);
+  return heads.find((h) => {
+    const k = headKeys(h);
+    if (plate && k.plate === plate) return true;
+    if (k.head.includes(head)) return true;
+    return Boolean(plate) && k.head.includes(plate);
+  });
+}
+
+/** `P038 (RJA344XA)` for a ticket's truck — the raw code when it is unknown. */
+export function truckRefLabel(reg: string | null | undefined, heads: TruckHead[]): string {
+  const raw = String(reg ?? "").trim();
+  if (!raw) return "—";
+  if (/^workshop$/i.test(raw)) return "Workshop";
+  const head = resolveTruckHead(raw, heads);
+  return head ? truckLabel(head) : raw;
+}
+
+/**
+ * THE ASSET ON THE PAPER — the head's cap number or the tail's number, never
+ * the plate.
+ *
+ * The store issues to a head or a tail, and the workshop floor knows them by the
+ * cap painted on the cab and the number on the tail; a plate (AAA333YP) means
+ * nothing on the tyre wall. Both sides file their plate as `truckReg`, so the
+ * ticket's target type decides which half of the register to read.
+ */
+export function assetLabel(
+  reg: string | null | undefined,
+  targetType: string | null | undefined,
+  heads: TruckHead[],
+  tails: TruckTail[] = [],
+): string {
+  const raw = String(reg ?? "").trim();
+  const kind = String(targetType ?? "")
+    .trim()
+    .toLowerCase();
+  if (!raw || /^workshop$/i.test(raw) || kind === "workshop") return "Workshop";
+  // Renovating is the fourth target (owner, 30 Nov 2026): no truck, so the
+  // paper names the work, not a cap number.
+  if (/^renovat/i.test(kind) || /^renovation$/i.test(raw)) return "Renovating";
+  const want = raw.toLowerCase();
+  const tail = tails.find(
+    (t) =>
+      String(t.number ?? "")
+        .trim()
+        .toLowerCase() === want ||
+      String(t.registration ?? "")
+        .trim()
+        .toLowerCase() === want,
+  );
+  const head = resolveTruckHead(raw, heads);
+  if (/tail/.test(kind)) {
+    return tail ? `Tail ${tail.number}` : head ? `Tail ${displayHeadCap(head) || head.number}` : raw;
+  }
+  if (head) return `Head ${displayHeadCap(head) || head.number}`;
+  if (tail) return `Tail ${tail.number}`;
+  return raw;
 }
 
 export function resolveTruck(order: WorkOrder, heads: TruckHead[]): TruckHead | undefined {

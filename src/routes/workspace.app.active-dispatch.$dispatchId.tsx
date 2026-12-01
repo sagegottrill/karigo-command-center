@@ -36,7 +36,7 @@ import type { Driver, Trip } from "@/lib/fleetopsx/types";
 import { dispatchFields, printDispatch } from "@/components/fleetopsx/dispatch-details-modal";
 import { completeTripReturn } from "@/lib/fleetopsx/return-trip";
 import { canSeeTmPricing } from "@/lib/fleetopsx/active-role";
-import { expectedReturnAt, tripDelay } from "@/lib/fleetopsx/trip-duration";
+import { delayStatusAt, expectedReturnAt, tripDelay } from "@/lib/fleetopsx/trip-duration";
 import { cn } from "@/lib/utils";
 
 export const Route = createFileRoute("/workspace/app/active-dispatch/$dispatchId")({
@@ -684,6 +684,7 @@ function LogLocationPage() {
           <div className="grid gap-5">
             <HistoryCard
               title="Trip History"
+              trip={trip}
               stages={["Loading", "In Transit", "At Destination", "Offloaded"]}
               sites={sites}
               checkpoints={checkpoints}
@@ -724,13 +725,22 @@ function DetailRow({ label, value }: { label: string; value: string }) {
  * every logged location under it is a sub-dot, so the Tracking team can keep
  * adding locations to any stage and the list just grows.
  */
+/** Readable ink for each status on a tinted pill (the dot keeps the raw hue). */
+const STAGE_STATUS_INK: Record<TrackingDelayStatus, string> = {
+  "On Schedule": "#0B7A4E",
+  "Slight delay": "#B26A00",
+  "Significant Delay": "#C0392B",
+};
+
 function HistoryCard({
   title,
+  trip,
   stages,
   sites,
   checkpoints,
 }: {
   title: string;
+  trip: Trip;
   stages: TrackingLeg[];
   /** Requested loading sites — the Loading stage lists every one of them. */
   sites: string[];
@@ -740,6 +750,31 @@ function HistoryCard({
   // stage shows what was logged against it.
   const dotsFor = (stage: TrackingLeg) => stageDots(stage, sites, checkpoints);
   const total = stages.reduce((n, s) => n + dotsFor(s).length, 0);
+  /**
+   * THE SCHEDULE, READ STAGE BY STAGE (Daniel, 17 Nov 2026).
+   *
+   * The card used to carry timestamps and nothing else, so the delay word lived
+   * only in the header and the reader could not tell WHEN the run slipped. Each
+   * stage now says where the promise stood at its own last log — same promise,
+   * same bands as the header (trip-duration.ts), measured at that moment. A
+   * dispatch with no duration set has nothing to be measured against, so only
+   * its newest stage carries the current status, marked "now".
+   */
+  const stageTimes = new Map<TrackingLeg, number>();
+  for (const stage of stages) {
+    const latest = dotsFor(stage).find((d) => d.logged && d.at);
+    const ms = latest?.at ? new Date(latest.at).getTime() : NaN;
+    if (!Number.isNaN(ms)) stageTimes.set(stage, ms);
+  }
+  const newestStage = [...stageTimes.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? null;
+  const stageStatus = (stage: TrackingLeg): { status: TrackingDelayStatus; isNow: boolean } | null => {
+    const ms = stageTimes.get(stage);
+    if (ms === undefined) return null;
+    const atStage = delayStatusAt(trip, new Date(ms));
+    if (atStage) return { status: atStage, isNow: false };
+    // No promise: the current status belongs to the stage that was reached last.
+    return stage === newestStage ? { status: getTrackingDelayStatus(trip), isNow: true } : null;
+  };
   return (
     <section className="rounded-[10px] bg-white p-5 shadow-[0px_4px_16px_rgba(12,12,13,0.05)]">
       <h3 className="mb-4 border-b border-[#E2E5E9] pb-3 text-[18px] font-semibold tracking-[0.4px] text-[#5C6470]">
@@ -788,6 +823,27 @@ function HistoryCard({
                       })}
                     </span>
                   ) : null}
+                  {/* Where the schedule stood when this stage was reached. */}
+                  {(() => {
+                    const mark = stageStatus(stage);
+                    if (!mark) return null;
+                    const hue = TRACKING_DELAY_COLOR[mark.status];
+                    return (
+                      <span
+                        className="flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold"
+                        style={{ backgroundColor: `${hue}1F`, color: STAGE_STATUS_INK[mark.status] }}
+                        title={
+                          mark.isNow
+                            ? "No duration set on this dispatch — this is its status now"
+                            : `Status when this stage was logged (promised return ${expectedReturnAt(trip)?.toLocaleDateString("en-GB", { day: "numeric", month: "short" }) ?? "not set"})`
+                        }
+                      >
+                        <span className="size-1.5 rounded-full" style={{ backgroundColor: hue }} />
+                        {mark.status}
+                        {mark.isNow ? " · now" : ""}
+                      </span>
+                    );
+                  })()}
                 </div>
                 {/* Sub-dots: one per logged location, newest first. */}
                 <ol className="ml-[7px] flex flex-col gap-3 border-l border-[#E2E5E9] pl-5">
@@ -813,7 +869,18 @@ function HistoryCard({
                           {row.label}
                         </span>
                         {row.logged && when ? (
-                          <span className="text-[10px] font-medium text-[#5C6470]">{when}</span>
+                          <span className="flex flex-wrap items-center gap-1 text-[10px] font-medium text-[#5C6470]">
+                            <span>{when}</span>
+                            {row.by ? (
+                              <>
+                                <span className="text-[#8E95A1]">•</span>
+                                <span>
+                                  logged by{" "}
+                                  <span className="font-semibold text-[#1B2432]">{row.by}</span>
+                                </span>
+                              </>
+                            ) : null}
+                          </span>
                         ) : null}
                         {!row.logged ? (
                           <span className="text-[10px] font-medium text-[#8E95A1]">

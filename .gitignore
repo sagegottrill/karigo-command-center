@@ -51,3 +51,7 @@ ssh_run.mjs
 scripts/figma-sync.js
 figma_node_472_14549.json
 AGENT_SECRETS.example.md
+
+# regenerable build snapshots
+.tmpdev/*.tar.gz
+handover/*.tar.gz

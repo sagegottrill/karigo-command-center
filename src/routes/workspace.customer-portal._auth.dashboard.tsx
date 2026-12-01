@@ -7,6 +7,8 @@ import { RowActionMenu } from "@/components/fleetopsx/row-action-menu";
 import { displayRequestedTruckType } from "@/lib/fleetopsx/display-ids";
 import { displayRequestId } from "@/lib/fleetopsx/request-id";
 import {
+  isPartnerEditableStatus,
+  isPartnerWithdrawable,
   partnerPortalOrder,
   toPartnerUiStatus,
   type PartnerUiStatus,
@@ -49,6 +51,8 @@ function partnerStatusClass(status: PartnerUiStatus) {
       return "bg-[#CB30E0] text-white";
     case "Completed":
       return "bg-[#007AFF] text-white";
+    case "Deleted":
+      return "border border-[#C4CAD2] bg-[#F1F2F4] text-[#5C6470]";
     default: {
       const _exhaustive: never = status;
       return _exhaustive;
@@ -61,16 +65,6 @@ function formatTripDate(value: string | undefined) {
   const d = new Date(value);
   if (Number.isNaN(d.getTime())) return value;
   return d.toLocaleDateString("en-GB", { day: "2-digit", month: "short", year: "numeric" });
-}
-
-/**
- * A partner can withdraw only a request nobody has acted on yet — mirrors the
- * server rule, so the Delete action disappears once the TM has handled it.
- */
-function isWithdrawable(status: string): boolean {
-  return ["Requested", "Draft", "Awaiting Approval", "Approved", "Approved for Dispatch", "Stopped"].includes(
-    status,
-  );
 }
 
 function isPartnerTrip(trip: Trip, companyName: string | undefined) {
@@ -92,6 +86,10 @@ function PartnerPortalDashboard() {
   const [loading, setLoading] = useState(true);
   const [sortModalOpen, setSortModalOpen] = useState(false);
   const [deleteModalOpen, setDeleteModalOpen] = useState<string | null>(null);
+  // The server is the last word on a withdrawal (a truck may have been assigned
+  // while this page sat open) — its refusal is shown here instead of vanishing
+  // into an unhandled rejection.
+  const [deleteError, setDeleteError] = useState<string | null>(null);
   const [rowMenuOpen, setRowMenuOpen] = useState<string | null>(null);
   const [searchQuery, setSearchQuery] = useState("");
   const [sortKey, setSortKey] = useState<
@@ -198,7 +196,15 @@ function PartnerPortalDashboard() {
 
   const handleDelete = async () => {
     if (!deleteModalOpen) return;
-    await tripService.delete(deleteModalOpen);
+    try {
+      await tripService.delete(deleteModalOpen);
+    } catch (err) {
+      setDeleteError(
+        err instanceof Error ? err.message : "Could not cancel this request. Please try again.",
+      );
+      return;
+    }
+    setDeleteError(null);
     setDeleteModalOpen(null);
     await refresh();
   };
@@ -206,6 +212,10 @@ function PartnerPortalDashboard() {
   const openDetails = (trip: Trip, edit = false) => {
     try {
       sessionStorage.setItem(`fleetopsx_partner_trip_${trip.id}`, JSON.stringify(trip));
+      // "Open it in the form" travels with the row, not only in the URL: the
+      // router hands `?edit=1` back in a shape the ticket route cannot rely on,
+      // and the action silently landed on a read-only page with the form shut.
+      if (edit) sessionStorage.setItem(`fleetopsx_partner_edit_${trip.id}`, "1");
     } catch {
       /* ignore quota */
     }
@@ -232,18 +242,11 @@ function PartnerPortalDashboard() {
     return word === "Returned" ? "returned" : word === "Declined" ? "declined" : "note";
   };
 
-  const isEditable = (status: string) =>
-    [
-      "Requested",
-      "Draft",
-      // TM approved the request but no truck is committed yet — the partner may
-      // still correct it (editing re-opens it as a fresh request).
-      "Approved",
-      "Approved for Dispatch",
-      "Awaiting Approval",
-      // A declined request is closed: the partner may withdraw it from the list
-      // (see isWithdrawable), not edit a request the TM already answered.
-    ].includes(status);
+  // The same rule the API enforces (including Scheduled — a scheduled request
+  // is still the partner's to correct until the truck rolls). A declined
+  // request is closed: it can be withdrawn (see isPartnerWithdrawable), not
+  // edited.
+  const isEditable = (status: string) => isPartnerEditableStatus(status);
 
   const openSortModal = () => {
     setDraftSortKey(sortKey);
@@ -510,12 +513,15 @@ function PartnerPortalDashboard() {
                                     },
                                   ]
                                 : []),
-                              // Only a still-pending request can be withdrawn.
-                              ...(isWithdrawable(r.status)
+                              // Withdrawable until a truck or driver is on it.
+                              ...(isPartnerWithdrawable(r)
                                 ? [
                                     {
-                                      label: "Delete",
-                                      onSelect: () => setDeleteModalOpen(r.id),
+                                      label: "Cancel Request",
+                                      onSelect: () => {
+                                        setDeleteError(null);
+                                        setDeleteModalOpen(r.id);
+                                      },
                                       danger: true,
                                     },
                                   ]
@@ -658,11 +664,14 @@ function PartnerPortalDashboard() {
                                         },
                                       ]
                                     : []),
-                                  ...(isWithdrawable(r.status)
+                                  ...(isPartnerWithdrawable(r)
                                     ? [
                                         {
-                                          label: "Delete",
-                                          onSelect: () => setDeleteModalOpen(r.id),
+                                          label: "Cancel Request",
+                                          onSelect: () => {
+                                            setDeleteError(null);
+                                            setDeleteModalOpen(r.id);
+                                          },
                                           danger: true,
                                         },
                                       ]
@@ -732,16 +741,25 @@ function PartnerPortalDashboard() {
             <div className="mb-4 grid size-[60px] place-items-center rounded-lg border-2 border-[#ED351D]">
               <span className="text-[24px] font-semibold text-[#ED351D]">!</span>
             </div>
-            <p className="mb-8 max-w-[200px] text-[14px] font-medium text-[#5C6470]">
-              Are you sure you want to delete this request?
-            </p>
+            <div className="mb-8 flex max-w-[240px] flex-col items-center gap-2">
+              <p className="text-[14px] font-medium text-[#5C6470]">
+                Cancel this request? It leaves your list, and the Transport Manager sees it was
+                withdrawn by you.
+              </p>
+              {deleteError ? (
+                <p className="text-[12px] font-medium text-[#B42318]">{deleteError}</p>
+              ) : null}
+            </div>
             <div className="flex w-full justify-center gap-4">
               <button
                 type="button"
-                onClick={() => setDeleteModalOpen(null)}
+                onClick={() => {
+                  setDeleteModalOpen(null);
+                  setDeleteError(null);
+                }}
                 className="h-10 flex-1 text-[14px] font-medium text-[#ED351D]"
               >
-                Cancel
+                Keep it
               </button>
               <button
                 type="button"

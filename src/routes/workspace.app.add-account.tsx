@@ -1,3 +1,4 @@
+import { REQUEST_AUTHORIZE_ROLES } from "@/lib/fleetopsx/engineering-helpers";
 import { createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
 import { Check, Download, MoreVertical, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -22,7 +23,7 @@ export const Route = createFileRoute("/workspace/app/add-account")({
   // — otherwise the form fills in fine and only fails at Save with 403.
   beforeLoad: () => {
     if (typeof window === "undefined") return;
-    const allowed = ["Transport Manager", "Platform Admin"];
+    const allowed = REQUEST_AUTHORIZE_ROLES;
     if (!authService.getRoles().some((r: any) => allowed.includes(r))) {
       throw redirect({ to: "/workspace/app/unauthorized" });
     }

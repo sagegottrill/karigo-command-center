@@ -124,7 +124,7 @@ export function RaisePartsRequestModal({
       role="dialog"
       aria-modal="true"
       aria-label="Request parts"
-      onClick={onClose}
+      // Outside clicks no longer dismiss this form: typed work is lost.
     >
       <div
         className="flex max-h-[90vh] w-[560px] max-w-full flex-col gap-4 overflow-y-auto rounded-[10px] bg-white p-5 shadow-[0px_4px_16px_rgba(12,12,13,0.1)]"

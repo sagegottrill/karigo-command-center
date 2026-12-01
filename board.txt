@@ -1,0 +1,238 @@
+      <div className="w-full rounded-[10px] border border-[#E2E5E9] bg-white p-5 shadow-[0px_4px_16px_rgba(12,12,13,0.05)]">
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-4 border-b border-[#E2E5E9] pb-5">
+          <div className="flex items-center gap-3">
+            <h3 className="text-[20px] font-semibold leading-7 tracking-[0.4px] text-[#1B2432]">
+              {tab === "parts" ? "Part Request Awaiting Approval" : "Lubricant Request Awaiting Approval"}
+            </h3>
+            <span className="grid h-7 min-w-[28px] place-items-center rounded-[4px] bg-[#ED351D] px-2 text-[13px] font-bold text-white">
+              {tab === "parts" ? pendingParts.length : pendingLube.length}
+            </span>
+          </div>
+          <div className="flex h-10 items-center rounded bg-[#F1F2F4] px-1">
+            {([
+              ["parts", "Parts Requests"],
+              ["lubricant", "Lubricant Requests"],
+            ] as const).map(([t, label]) => {
+              const n = t === "parts" ? groups.filter((g) => !["Mixed", "Rejected"].includes(g.stage)).length : engFuel.length;
+              return (
+                <button
+                  key={t}
+                  type="button"
+                  onClick={() => setTab(t)}
+                  className={cn(
+                    "h-8 rounded px-3 text-[13px] font-medium",
+                    tab === t ? "bg-white shadow-sm" : "text-[#8E95A1] hover:text-[#344256]",
+                  )}
+                >
+                  {label} ({n})
+                </button>
+              );
+            })}
+          </div>
+        </div>
+
+        {tab === "parts" ? (
+          pendingParts.length === 0 ? (
+            <FigmaEmptyState
+              title="No parts request awaits approval"
+              body="Engineering raises; HOE validates; what reaches this desk needs your authorization."
+            />
+          ) : (
+            <div className="flex flex-col gap-4">
+              {pendingParts.map((g) => {
+                const decided = !canTM || busyId === g.key;
+                return (
+                  <div key={g.key} className={cn("rounded-[10px] border border-[#E2E5E9] bg-[#F1F2F4]/40 p-4", decided && "opacity-60")}>
+                    <div className="flex flex-wrap items-start justify-between gap-3">
+                      <div>
+                        <p className="text-[15px] font-semibold text-[#1B2432]">
+                          {g.truckReg === "WORKSHOP" ? "Workshop" : g.truckReg}
+                        </p>
+                        <p className="mt-0.5 text-[13px] text-[#5C6470]">
+                          Requested by: <span className="text-[#344256]">Engr. {g.requestedBy || "\u2014"}</span>
+                          {" \u2022 "}
+                          {g.key}
+                        </p>
+                      </div>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={busyId === g.key}
+                          onClick={() => void rejectGroup(g.key, g.lines)}
+                          className="h-9 rounded border border-[#E2E5E9] bg-white px-3.5 text-[13px] font-medium text-[#1B2432] hover:bg-[#F7F8FA] disabled:opacity-60"
+                        >
+                          Reject Request
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyId === g.key}
+                          onClick={() => void approveGroup(g.key, g.lines)}
+                          className="h-9 rounded bg-[#2ECC71] px-3.5 text-[13px] font-medium text-white hover:bg-[#28b564] disabled:opacity-60"
+                        >
+                          Authorize Part Approval
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            downloadCsv(`request_${g.key}.csv`, [
+                              ["Group", "Target", "Truck", "Requested by", "Part", "Qty", "Unit cost"],
+                              ...g.lines.map((l) => [g.key, g.targetType, g.truckReg, g.requestedBy, l.part, String(l.quantity), String(l.unitCost ?? "")]),
+                            ])
+                          }
+                          className="grid size-9 place-items-center rounded border border-[#E2E5E9] bg-white text-[#5C6470] hover:bg-[#F7F8FA]"
+                          aria-label="Export request"
+                        >
+                          <Printer className="size-4" />
+                        </button>
+                      </div>
+                    </div>
+                    <div className="mt-2 rounded-[6px] border border-[#F3A69A] bg-[#FFF5F4] px-3 py-2">
+                      <p className="text-[13px] font-semibold text-[#ED351D]">Description:</p>
+                      <p className="text-[13px] text-[#1B2432]">{g.description || "\u2014"}</p>
+                    </div>
+                    <div className="mt-2 overflow-hidden rounded-[6px] border border-[#E2E5E9]">
+                      <div className="grid grid-cols-[1fr_72px_110px] items-center bg-[#F7F8FA] px-3 py-1.5 text-[11px] font-semibold uppercase tracking-[0.5px] text-[#8E95A1]">
+                        <span>Part Number</span>
+                        <span>Quantity</span>
+                        <span className="text-right">Available Stock</span>
+                      </div>
+                      {g.lines.map((l) => {
+                        const stock = stockOf(l.part);
+                        return (
+                          <div key={l.id} className="grid grid-cols-[1fr_72px_110px] items-center border-t border-[#E2E5E9] px-3 py-2">
+                            <span className="min-w-0">
+                              <span className="block truncate text-[13.5px] font-medium text-[#1B2432]">
+                                {l.part}
+                              </span>
+                              {l.unitCost ? (
+                                <span className="block text-[11.5px] text-[#8E95A1]">{formatNairaFull(l.unitCost)}</span>
+                              ) : null}
+                            </span>
+                            <span className="grid h-7 w-16 place-items-center rounded border border-[#E2E5E9] bg-white text-[13px] font-semibold tabular-nums">
+                              {l.quantity}
+                            </span>
+                            <span className="text-right text-[13px] font-semibold tabular-nums text-[#1B2432]">
+                              {stock === null ? "\u2014" : stock}
+                            </span>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )
+        ) : pendingLube.length === 0 ? (
+          <FigmaEmptyState
+            title="No lubricant request awaits approval"
+            body="Engineering draws pass HOE first; what is HOE-approved waits here for authorization."
+          />
+        ) : (
+          <div className="flex flex-col gap-4">
+            {pendingLube.map((r) => {
+              const badge = fuelBadge(r);
+              const hoe = r.status === "Requested";
+              const decided = !canTM || busyId === r.id;
+              return (
+                <div key={r.id} className={cn("rounded-[10px] border border-[#E2E5E9] bg-[#F1F2F4]/40 p-4", decided && "opacity-60")}>
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div>
+                      <p className="text-[15px] font-semibold text-[#1B2432]">
+                        {r.plateNumber === "WORKSHOP" ? "Workshop" : r.plateNumber || r.reference}
+                      </p>
+                      <p className="mt-0.5 text-[13px] text-[#5C6470]">
+                        Requested by: <span className="text-[#344256]">Engr. {r.requestedBy || "\u2014"}</span>
+                        {" \u2022 "}
+                        {r.reference}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={busyId === r.id}
+                        onClick={() => void decideFuel(r, false, hoe)}
+                        className="h-9 rounded border border-[#E2E5E9] bg-white px-3.5 text-[13px] font-medium text-[#1B2432] hover:bg-[#F7F8FA] disabled:opacity-60"
+                      >
+                        Reject Request
+                      </button>
+                      <button
+                        type="button"
+                        disabled={busyId === r.id}
+                        onClick={() => void decideFuel(r, true, hoe)}
+                        className="h-9 rounded bg-[#2ECC71] px-3.5 text-[13px] font-medium text-white hover:bg-[#28b564] disabled:opacity-60"
+                      >
+                        Authorize Part Approval
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          downloadCsv(`request_${r.reference}.csv`, [
+                            ["Reference", "Type", "Litres", "Requested by", "Purpose", "Status"],
+                            [r.reference, r.fuelType, String(r.quantity), r.requestedBy, r.purpose || "", r.status],
+                          ])
+                        }
+                        className="grid size-9 place-items-center rounded border border-[#E2E5E9] bg-white text-[#5C6470] hover:bg-[#F7F8FA]"
+                        aria-label="Export request"
+                      >
+                        <Printer className="size-4" />
+                      </button>
+                    </div>
+                  </div>
+                  <div className="mt-2 rounded-[6px] border border-[#E2E5E9] bg-white px-3 py-2">
+                    <p className="text-[13px] font-semibold text-[#1B2432]">Description:</p>
+                    <p className="text-[13px] text-[#344256]">
+                      {r.purpose || "\u2014"} {badge ? ` \u2022 ${badge.label}` : ""}
+                    </p>
+                  </div>
+                  <div className="mt-2 overflow-hidden rounded-[6px] border border-[#E2E5E9]">
+                    <div className="grid grid-cols-[1fr_110px] items-center bg-[#F7F8FA] px-3 py-1.5 text-[11px] font-semibold uppercase tracking-[0.5px] text-[#8E95A1]">
+                      <span>Lubricant</span>
+                      <span className="text-right">Available litres</span>
+                    </div>
+                    <div className="grid grid-cols-[1fr_110px] items-center border-t border-[#E2E5E9] px-3 py-2">
+                      <span className="text-[13.5px] font-medium text-[#1B2432]">{r.fuelType}</span>
+                      <span className="text-right text-[13px] font-semibold tabular-nums text-[#1B2432]">
+                        {r.quantity.toLocaleString()} litres
+                      </span>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        )}
+
+        <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-[#E2E5E9] pt-4">
+          <span className="text-[13px] text-[#5C6470]">
+            1 - {tab === "parts" ? pendingParts.length : pendingLube.length} of{" "}
+            {tab === "parts" ? pendingParts.length : pendingLube.length}
+          </span>
+          <button
+            type="button"
+            onClick={() =>
+              tab === "parts"
+                ? downloadCsv(
+                    "parts_requests_authorization.csv",
+                    [
+                      ["Group", "Target", "Truck", "Requested by", "Description", "Part", "Qty", "Unit cost"],
+                      ...pendingParts.flatMap((g) =>
+                        g.lines.map((l) => [g.key, g.targetType, g.truckReg, g.requestedBy, g.description, l.part, String(l.quantity), String(l.unitCost ?? "")]),
+                      ),
+                    ],
+                  )
+                : downloadCsv(
+                    "lubricant_requests_authorization.csv",
+                    [
+                      ["Reference", "Type", "Litres", "Requested by", "Purpose", "Status"],
+                      ...pendingLube.map((r) => [r.reference, r.fuelType, String(r.quantity), r.requestedBy, r.purpose || "", r.status]),
+                    ],
+                  )
+            }
+            className="flex h-10 items-center gap-2 rounded bg-[#1B2432] px-4 text-[13px] font-medium text-white hover:bg-[#2a3547]"
+          >
+            <Download className="size-4" />
+            Export CVS
+          </button>
+        </div>
+      </div>

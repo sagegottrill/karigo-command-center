@@ -1,8 +1,9 @@
 import { createFileRoute, redirect } from "@tanstack/react-router";
 import { useEffect, useMemo, useRef, useState } from "react";
 import * as XLSX from "xlsx";
-import { ArrowDown, ArrowUp, FileSpreadsheet, PackagePlus, Plus } from "lucide-react";
-import { toast } from "sonner";
+import { ArrowDown, ArrowUp, FileSpreadsheet, PackagePlus, Plus, Trash2 } from "lucide-react";
+import { toast } from "sonner"
+import { ConfirmDialog } from "@/components/fleetopsx/confirm-dialog";;
 import {
   CardShell,
   ModalActions,
@@ -18,6 +19,7 @@ import {
   type RestockRequestRow,
 } from "@/lib/fleetopsx/services";
 import type { InventoryItem } from "@/lib/fleetopsx/types";
+import { classifyStoreLine } from "@/lib/fleetopsx/indirect-categories";
 import { useAutoRefresh } from "@/lib/fleetopsx/use-auto-refresh";
 
 /**
@@ -51,7 +53,384 @@ export const Route = createFileRoute("/workspace/app/procurement/inventory")({
   component: ProcurementInventoryPage,
 });
 
-const PAGE_SIZE = 12;
+// The shelf is long (thousands of lines). Twelve to a page turned browsing it
+// into paging; thirty shows a working block at a glance without a wall of rows.
+/**
+ * WHAT THE SHELF CANNOT PRICE, AND WHAT THE VENDORS DID TO IT (18 Nov 2026).
+ *
+ * Two gaps the weighted average exposed. A line with no cost still issues — it
+ * just charges the truck ₦0, so the maintenance file, the indirect figure and
+ * the store's valuation all understate the same money. And the buying desk had
+ * no view of a vendor walking its price up over successive deliveries, which is
+ * the negotiation evidence it is actually paid to use.
+ */
+function CostHealthPanel() {
+  const [items, setItems] = useState<InventoryItem[] | null>(null);
+  const [moves, setMoves] = useState<any[] | null>(null);
+  const [variance, setVariance] = useState<{ count: number; total: number; rows: any[] } | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    inventoryService
+      .list()
+      .then((rows) => alive && setItems(rows))
+      .catch(() => alive && setItems([]));
+    inventoryService
+      .movements()
+      .then((rows) => alive && setMoves(rows as any[]))
+      .catch(() => alive && setMoves([]));
+    inventoryService
+      .poVariance()
+      .then((res) =>
+        alive &&
+        setVariance({
+          count: Number(res?.count ?? 0),
+          total: Number(res?.totalVariance ?? 0),
+          rows: res?.rows ?? [],
+        }),
+      )
+      .catch(() => alive && setVariance({ count: 0, total: 0, rows: [] }));
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const unpriced = (items ?? []).filter(
+    (item) => Number(item.stock ?? 0) > 0 && !(Number(item.unitCost ?? 0) > 0),
+  );
+
+  const movement = useMemo(() => {
+    const bySku = new Map<
+      string,
+      { sku: string; name: string; prices: { at: string; cost: number; vendor: string }[] }
+    >();
+    for (const m of moves ?? []) {
+      if (String(m.kind) !== "Purchase") continue;
+      const cost = Number(m.unitCost ?? 0);
+      if (!(cost > 0)) continue;
+      const key = String(m.sku || m.itemName || "").trim();
+      if (!key) continue;
+      const row = bySku.get(key) ?? {
+        sku: String(m.sku || "—"),
+        name: String(m.itemName || ""),
+        prices: [],
+      };
+      row.prices.push({ at: String(m.actedAt || ""), cost, vendor: String(m.vendor || "") });
+      bySku.set(key, row);
+    }
+    const out: {
+      sku: string;
+      name: string;
+      before: number;
+      after: number;
+      pct: number;
+      vendor: string;
+    }[] = [];
+    for (const row of bySku.values()) {
+      const sorted = row.prices.sort((a, b) => new Date(a.at).getTime() - new Date(b.at).getTime());
+      if (sorted.length < 2) continue;
+      const last = sorted[sorted.length - 1];
+      const prev = sorted[sorted.length - 2];
+      if (!last || !prev) continue;
+      if (!(prev.cost > 0)) continue;
+      const pct = ((last.cost - prev.cost) / prev.cost) * 100;
+      if (Math.abs(pct) < 1) continue;
+      out.push({ ...row, before: prev.cost, after: last.cost, pct, vendor: last.vendor });
+    }
+    return out.sort((a, b) => Math.abs(b.pct) - Math.abs(a.pct)).slice(0, 6);
+  }, [moves]);
+
+  /**
+   * WHAT THE SHELF IS HOLDING AND NOT MOVING (18 Nov 2026).
+   *
+   * ₦272M sits in the store and every line looks alike: one bought in 2023 and
+   * never drawn is valued exactly like one that moves weekly. A quarter without
+   * a movement is capital, not cover.
+   */
+  const dead = useMemo(() => {
+    const lastAt = new Map<string, number>();
+    for (const m of moves ?? []) {
+      const key = String(m.sku || m.itemName || "").trim();
+      const at = new Date(String(m.actedAt || "")).getTime();
+      if (!key || !Number.isFinite(at)) continue;
+      lastAt.set(key, Math.max(lastAt.get(key) ?? 0, at));
+    }
+    const cutoff = Date.now() - 90 * 86_400_000;
+    let value = 0;
+    let lines = 0;
+    const worst: { sku: string; name: string; value: number; days: number }[] = [];
+    for (const item of items ?? []) {
+      const stock = Number(item.stock ?? 0);
+      if (stock <= 0) continue;
+      const at = lastAt.get(String(item.sku || "").trim());
+      if (at && at > cutoff) continue;
+      const money = stock * Number(item.unitCost ?? 0);
+      value += money;
+      lines += 1;
+      if (money > 0) {
+        worst.push({
+          sku: item.sku,
+          name: item.name,
+          value: money,
+          days: at ? Math.floor((Date.now() - at) / 86_400_000) : 999,
+        });
+      }
+    }
+    worst.sort((a, b) => b.value - a.value);
+    return { value, lines, worst: worst.slice(0, 4) };
+  }, [items, moves]);
+
+  /**
+   * WHAT WILL RUN OUT, AT THE RATE IT IS ACTUALLY BEING DRAWN (18 Nov 2026).
+   *
+   * A reorder level is a number somebody typed once. Thirty days of issues say
+   * how fast a part really leaves the shelf, so the desk can be told the three
+   * that will not last the month instead of finding out at the counter.
+   */
+  const cover = useMemo(() => {
+    const used = new Map<string, number>();
+    const since = Date.now() - 30 * 86_400_000;
+    for (const m of moves ?? []) {
+      if (String(m.kind) !== "Issue") continue;
+      if (new Date(String(m.actedAt || "")).getTime() < since) continue;
+      const key = String(m.sku || m.itemName || "").trim();
+      if (!key) continue;
+      used.set(key, (used.get(key) ?? 0) + Math.abs(Number(m.quantity ?? 0)));
+    }
+    const rows: { sku: string; name: string; days: number; suggest: number }[] = [];
+    for (const item of items ?? []) {
+      const stock = Number(item.stock ?? 0);
+      const perMonth = used.get(String(item.sku || "").trim()) ?? 0;
+      if (!(perMonth > 0)) continue;
+      const days = (stock / perMonth) * 30;
+      if (days >= 21) continue;
+      rows.push({
+        sku: item.sku,
+        name: item.name,
+        days: Math.round(days),
+        suggest: Math.max(0, Math.ceil((perMonth / 30) * 45) - stock),
+      });
+    }
+    return rows.sort((a, b) => a.days - b.days).slice(0, 5);
+  }, [items, moves]);
+
+  /**
+   * THE VALUE ON THE SHELF, SPLIT THE WAY THE INDIRECT LEDGER SPLITS IT
+   * (18 Nov 2026). The wall says how much of the month's cost was tyres; this
+   * says how much money is parked in them — the same five buckets, the other
+   * side of the trade.
+   */
+  const byBucket = useMemo(() => {
+    const out = new Map<string, number>();
+    for (const item of items ?? []) {
+      const stock = Number(item.stock ?? 0);
+      if (stock <= 0) continue;
+      const bucket =
+        String((item as any).costCategory || "").trim() ||
+        classifyStoreLine(`${item.name ?? ""} ${item.sku ?? ""}`);
+      out.set(bucket, (out.get(bucket) ?? 0) + stock * Number(item.unitCost ?? 0));
+    }
+    return [...out.entries()].sort((a, b) => b[1] - a[1]);
+  }, [items]);
+
+  if (!items && !moves) return null;
+
+  return (
+    <div className="mb-4 grid grid-cols-1 gap-3 xl:grid-cols-2">
+      <div
+        className={`rounded-[8px] border p-4 ${
+          unpriced.length ? "border-[#F6D9A8] bg-[#FFFBF2]" : "border-[#E2E5E9] bg-white"
+        }`}
+      >
+        <div className="flex items-center justify-between gap-3">
+          <p className="text-[13px] font-semibold text-[#1B2432]">Lines on the shelf with no cost</p>
+          <span
+            className={`rounded-[4px] px-2 py-0.5 text-[12px] font-bold ${
+              unpriced.length ? "bg-[#F2C200] text-[#1B2432]" : "bg-[#E8F8EF] text-[#177A47]"
+            }`}
+          >
+            {unpriced.length}
+          </span>
+        </div>
+        <p className="mt-1 text-[12px] leading-4 text-[#5C6470]">
+          Every issue from these lines charges the truck ₦0, so the maintenance file and the store
+          valuation both understate the same money. Entering a purchase on the line fixes both.
+        </p>
+        {unpriced.length ? (
+          <div className="mt-2 flex flex-wrap gap-1.5">
+            {unpriced.slice(0, 8).map((item) => (
+              <span
+                key={item.id}
+                className="rounded-[4px] bg-white px-2 py-1 text-[11.5px] font-medium text-[#344256] ring-1 ring-[#E2E5E9]"
+              >
+                {item.sku} · {item.name} · {Number(item.stock ?? 0).toLocaleString("en-NG")}
+              </span>
+            ))}
+            {unpriced.length > 8 ? (
+              <span className="px-1 py-1 text-[11.5px] text-[#7C8794]">
+                + {unpriced.length - 8} more
+              </span>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
+
+      <div className="rounded-[8px] border border-[#E2E5E9] bg-white p-4">
+        <div className="flex items-center justify-between gap-3">
+          <p className="text-[13px] font-semibold text-[#1B2432]">Vendor price movement</p>
+          <span className="text-[11.5px] text-[#7C8794]">last delivery vs the one before</span>
+        </div>
+        {movement.length ? (
+          <div className="mt-2 divide-y divide-[#F1F2F4]">
+            {movement.map((row) => (
+              <div key={row.sku} className="flex items-center gap-3 py-1.5 text-[12px]">
+                <span className="min-w-0 flex-1 truncate text-[#344256]">
+                  <span className="font-semibold text-[#1B2432]">{row.sku}</span> · {row.name}
+                  {row.vendor ? <span className="text-[#7C8794]"> · {row.vendor}</span> : null}
+                </span>
+                <span className="tabular-nums text-[#5C6470]">
+                  {formatNairaFull(row.before)} → {formatNairaFull(row.after)}
+                </span>
+                <span
+                  className={`w-[58px] text-right tabular-nums font-semibold ${
+                    row.pct > 0 ? "text-[#C6432A]" : "text-[#177A47]"
+                  }`}
+                >
+                  {row.pct > 0 ? "+" : ""}
+                  {row.pct.toFixed(0)}%
+                </span>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="mt-2 text-[12px] text-[#5C6470]">
+            No line has changed price between two deliveries yet — nothing to challenge.
+          </p>
+        )}
+      </div>
+      <div className="rounded-[8px] border border-[#E2E5E9] bg-white p-4">
+        <div className="flex items-center justify-between gap-3">
+          <p className="text-[13px] font-semibold text-[#1B2432]">Holding still for 90 days</p>
+          <span className="text-[12px] font-semibold tabular-nums text-[#1B2432]">
+            {formatNairaFull(dead.value)}
+          </span>
+        </div>
+        <p className="mt-1 text-[12px] leading-4 text-[#5C6470]">
+          {dead.lines
+            ? `${dead.lines} line(s) with stock on the shelf and no movement in a quarter — capital parked, not cover.`
+            : "Nothing on the shelf has gone a quarter without a movement."}
+        </p>
+        {dead.worst.length ? (
+          <div className="mt-2 divide-y divide-[#F1F2F4]">
+            {dead.worst.map((row) => (
+              <div key={row.sku} className="flex items-center gap-3 py-1.5 text-[12px]">
+                <span className="min-w-0 flex-1 truncate text-[#344256]">
+                  <span className="font-semibold text-[#1B2432]">{row.sku}</span> · {row.name}
+                </span>
+                <span className="tabular-nums text-[#7C8794]">
+                  {row.days >= 999 ? "never moved" : `${row.days} days`}
+                </span>
+                <span className="w-[92px] text-right tabular-nums text-[#344256]">
+                  {formatNairaFull(row.value)}
+                </span>
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </div>
+
+      <div className="rounded-[8px] border border-[#E2E5E9] bg-white p-4">
+        <div className="flex items-center justify-between gap-3">
+          <p className="text-[13px] font-semibold text-[#1B2432]">Will not last the month</p>
+          <span className="text-[11.5px] text-[#7C8794]">30 days of issues, 45 days to buy</span>
+        </div>
+        {cover.length ? (
+          <div className="mt-2 divide-y divide-[#F1F2F4]">
+            {cover.map((row) => (
+              <div key={row.sku} className="flex items-center gap-3 py-1.5 text-[12px]">
+                <span className="min-w-0 flex-1 truncate text-[#344256]">
+                  <span className="font-semibold text-[#1B2432]">{row.sku}</span> · {row.name}
+                </span>
+                <span
+                  className={`w-[52px] text-right tabular-nums font-semibold ${
+                    row.days <= 7 ? "text-[#C6432A]" : "text-[#7A5B12]"
+                  }`}
+                >
+                  {row.days}d
+                </span>
+                <span className="w-[64px] text-right tabular-nums text-[#5C6470]">
+                  +{row.suggest}
+                </span>
+              </div>
+            ))}
+          </div>
+        ) : (
+          <p className="mt-2 text-[12px] text-[#5C6470]">
+            Every line that is being drawn has more than three weeks of cover.
+          </p>
+        )}
+      </div>
+
+      <div className="rounded-[8px] border border-[#E2E5E9] bg-white p-4">
+        <div className="flex items-center justify-between gap-3">
+          <p className="text-[13px] font-semibold text-[#1B2432]">Value on the shelf, by bucket</p>
+          <span className="text-[11.5px] text-[#7C8794]">stock × blended cost</span>
+        </div>
+        <div className="mt-2 space-y-1.5">
+          {byBucket.map(([bucket, value]) => (
+            <div key={bucket} className="flex items-center gap-3 text-[12px]">
+              <span className="min-w-0 flex-1 truncate text-[#344256]">{bucket}</span>
+              <span className="tabular-nums font-medium text-[#1B2432]">{formatNairaFull(value)}</span>
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <div className="rounded-[8px] border border-[#E2E5E9] bg-white p-4">
+        <div className="flex items-center justify-between gap-3">
+          <p className="text-[13px] font-semibold text-[#1B2432]">Paid above the approved quote</p>
+          <span
+            className={`rounded-[4px] px-2 py-0.5 text-[12px] font-bold ${
+              variance?.count ? "bg-[#FBE4DE] text-[#C6432A]" : "bg-[#E8F8EF] text-[#177A47]"
+            }`}
+          >
+            {variance?.count ?? 0}
+          </span>
+        </div>
+        <p className="mt-1 text-[12px] leading-4 text-[#5C6470]">
+          {variance?.count
+            ? `${formatNairaFull(Math.abs(variance.total))} across ${variance.count} received PO(s) invoiced at a different price than the Transport Manager approved.`
+            : "Every received PO was invoiced at the price on its quote."}
+        </p>
+        {variance?.rows?.length ? (
+          <div className="mt-2 divide-y divide-[#F1F2F4]">
+            {variance.rows.slice(0, 4).map((row: any) => (
+              <div key={row.id} className="flex items-center gap-3 py-1.5 text-[12px]">
+                <span className="min-w-0 flex-1 truncate text-[#344256]">
+                  <span className="font-semibold text-[#1B2432]">{row.part}</span>
+                  {row.vendor ? <span className="text-[#7C8794]"> · {row.vendor}</span> : null}
+                </span>
+                <span className="tabular-nums text-[#5C6470]">
+                  {formatNairaFull(row.quoted)} → {formatNairaFull(row.invoiced)}
+                </span>
+                <span
+                  className={`w-[88px] text-right tabular-nums font-semibold ${
+                    row.money > 0 ? "text-[#C6432A]" : "text-[#177A47]"
+                  }`}
+                >
+                  {row.money > 0 ? "+" : ""}
+                  {formatNairaFull(row.money)}
+                </span>
+              </div>
+            ))}
+          </div>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+const PAGE_SIZE = 30;
 
 const valueOf = (item: InventoryItem) =>
   Number(item.stock ?? 0) * Number(item.unitCost ?? 0);
@@ -149,6 +528,9 @@ function ProcurementInventoryPage() {
   // the Transport Manager. The board shows what is waiting so nobody buys twice.
   const [restocks, setRestocks] = useState<RestockRequestRow[]>([]);
   const [restockFor, setRestockFor] = useState<InventoryItem | null>(null);
+  // A line entered by mistake has to go somewhere; the trash asks first.
+  const [deleting, setDeleting] = useState<InventoryItem | null>(null);
+  const [deleteBusy, setDeleteBusy] = useState(false);
 
   const load = async () => {
     try {
@@ -162,6 +544,21 @@ function ProcurementInventoryPage() {
       toast.error("Could not read the shelf. Retry in a moment.");
     } finally {
       setLoading(false);
+    }
+  };
+
+  const removeLine = async () => {
+    if (!deleting) return;
+    setDeleteBusy(true);
+    try {
+      await inventoryService.deleteItem(deleting.id);
+      toast.success(`${deleting.sku} was removed from the shelf.`);
+      setDeleting(null);
+      await load();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "The line was not deleted.");
+    } finally {
+      setDeleteBusy(false);
     }
   };
 
@@ -344,18 +741,33 @@ function ProcurementInventoryPage() {
           />
         </div>
 
+        <CostHealthPanel />
+
         <div className="overflow-x-auto">
-          <table className="w-full min-w-[820px] border-collapse">
+          <table className="w-full min-w-[900px] border-collapse">
             <thead>
               <tr className="text-left text-[11.5px] font-semibold uppercase tracking-[0.5px] text-[#5C6470]">
                 <SortHeader label="Part Number" sortKey="sku" sort={sort} onSort={toggleSort} className="py-3 pl-4 pr-3" />
                 <SortHeader label="Part Name" sortKey="name" sort={sort} onSort={toggleSort} className="py-3 pr-3" />
                 <SortHeader label="Category" sortKey="category" sort={sort} onSort={toggleSort} className="py-3 pr-3" />
                 <SortHeader label="Unit Quantity" sortKey="stock" sort={sort} onSort={toggleSort} className="py-3 pr-3" align="right" />
-                <SortHeader label="Cost" sortKey="unitCost" sort={sort} onSort={toggleSort} className="py-3 pr-3" align="right" />
+                <SortHeader
+                  label="Blended"
+                  sortKey="unitCost"
+                  sort={sort}
+                  onSort={toggleSort}
+                  className="py-3 pr-3"
+                  align="right"
+                />
+                <th
+                  className="py-3 pr-3 text-right"
+                  title="What the last delivery actually cost — what a new buy costs today"
+                >
+                  Last Purchase
+                </th>
                 <SortHeader label="Stock Value" sortKey="value" sort={sort} onSort={toggleSort} className="py-3 pr-3" align="right" />
                 <SortHeader label="Status" sortKey="status" sort={sort} onSort={toggleSort} className="py-3 pr-3" />
-                <th className="w-[92px] py-3 pr-4" />
+                <th className="w-[160px] py-3 pr-4" />
               </tr>
             </thead>
             <tbody>
@@ -384,6 +796,26 @@ function ProcurementInventoryPage() {
                         ? formatNairaFull(Number(item.unitCost))
                         : "Set cost"}
                     </button>
+                  </td>
+                  <td className="py-3 pr-3 text-right text-[12.5px] tabular-nums">
+                    {(() => {
+                      const last = Number(item.lastPurchasePrice ?? 0);
+                      const blended = Number(item.currentWac ?? 0) || Number(item.unitCost ?? 0);
+                      if (!(last > 0)) return <span className="text-[#8A94A3]">—</span>;
+                      return (
+                        <span
+                          className={
+                            blended > 0 && last > blended
+                              ? "font-medium text-[#C6432A]"
+                              : blended > 0 && last < blended
+                                ? "font-medium text-[#127A45]"
+                                : "text-[#5C6470]"
+                          }
+                        >
+                          {formatNairaFull(last)}
+                        </span>
+                      );
+                    })()}
                   </td>
                   <td className="py-3 pr-3 text-right text-[12.5px] font-medium text-[#1B2432]">
                     {valueOf(item) > 0 ? formatNairaFull(valueOf(item)) : "—"}
@@ -423,13 +855,22 @@ function ProcurementInventoryPage() {
                       >
                         Modify
                       </button>
+                      <button
+                        type="button"
+                        onClick={() => setDeleting(item)}
+                        title="Delete this line — for stock entered by mistake"
+                        aria-label={`Delete ${item.sku}`}
+                        className="inline-flex items-center rounded-[6px] border border-[#E2E5E9] bg-white px-2 py-1 text-[12px] font-medium text-[#B42318] hover:bg-[#FDECEC]"
+                      >
+                        <Trash2 className="size-3.5" />
+                      </button>
                     </div>
                   </td>
                 </tr>
               ))}
               {!rows.length && (
                 <tr>
-                  <td colSpan={8} className="px-4 py-10 text-center text-[13px] text-[#8A94A3]">
+                  <td colSpan={9} className="px-4 py-10 text-center text-[13px] text-[#8A94A3]">
                     {loading ? "Reading the shelf…" : "No line matches that search."}
                   </td>
                 </tr>
@@ -497,6 +938,30 @@ function ProcurementInventoryPage() {
           }}
         />
       )}
+      <ConfirmDialog
+        open={Boolean(deleting)}
+        layout="stacked"
+        tone="danger"
+        title="Delete this shelf line?"
+        body={
+          deleting
+            ? `${deleting.sku} — ${deleting.name}\n\n${
+                Number(deleting.stock ?? 0) > 0
+                  ? `${Number(deleting.stock).toLocaleString("en-NG")} unit(s) on the shelf will be written off${
+                      Number(deleting.unitCost ?? 0) > 0
+                        ? ` at ${formatNairaFull(Number(deleting.unitCost) * Number(deleting.stock))}`
+                        : ""
+                    }.`
+                  : "Nothing is on the shelf, so no stock value is lost."
+              }\n\nThis cannot be undone.`
+            : ""
+        }
+        confirmLabel="Delete line"
+        cancelLabel="Keep it"
+        busy={deleteBusy}
+        onConfirm={() => void removeLine()}
+        onCancel={() => setDeleting(null)}
+      />
       {restockFor && (
         <RestockRequestModal
           item={restockFor}
@@ -706,8 +1171,12 @@ function RestockRequestModal({
   onDone: () => Promise<void>;
 }) {
   const [quantity, setQuantity] = useState("");
+  // The ask opens on what the line was LAST bought for — today's market price —
+  // and stays EMPTY for a line never bought. The approved price is written to
+  // the line as a real delivery price, so pre-filling the blended cost would
+  // overwrite the market figure with an average the moment the TM approves.
   const [unitPrice, setUnitPrice] = useState(
-    Number(item.unitCost ?? 0) > 0 ? String(item.unitCost) : "",
+    Number(item.lastPurchasePrice ?? 0) > 0 ? String(item.lastPurchasePrice) : "",
   );
   const [note, setNote] = useState("");
   const [busy, setBusy] = useState(false);

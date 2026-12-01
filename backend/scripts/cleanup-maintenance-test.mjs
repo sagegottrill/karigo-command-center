@@ -7,6 +7,8 @@ import 'dotenv/config';
 import { PrismaClient } from '@prisma/client';
 
 const prisma = new PrismaClient();
+// Fixture cleanup: any notification this run produced is test data too.
+const TEST_STARTED = new Date();
 (async () => {
   const reg = 'TESTSIGN01';
   const wos = await prisma.workOrder.findMany({ where: { truckReg: reg }, select: { id: true } });
@@ -33,6 +35,7 @@ const prisma = new PrismaClient();
 
   console.log('remaining maintenance threads ->', await prisma.conversation.count({ where: { kind: 'maintenance' } }));
   console.log('remaining test work orders    ->', await prisma.workOrder.count({ where: { truckReg: { startsWith: 'TEST' } } }));
+  await prisma.notification.deleteMany({ where: { createdAt: { gte: TEST_STARTED } } }).catch(() => {});
   await prisma.$disconnect();
 })().catch(async (e) => {
   console.error('FAILED:', e.message);

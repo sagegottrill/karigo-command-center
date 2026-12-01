@@ -16,6 +16,8 @@ import { PrismaClient } from '@prisma/client';
 
 const API = 'http://127.0.0.1:3001';
 const prisma = new PrismaClient();
+// Fixture cleanup: any notification this run produced is test data too.
+const TEST_STARTED = new Date();
 
 const admin = await prisma.user.findFirst({
   where: { role: 'Platform Admin', status: 'Active' },
@@ -123,5 +125,6 @@ for (const path of ROUTES) {
 
 console.log('\n' + (failures.length ? `${failures.length} FAILING ENDPOINT(S)` : 'every endpoint answered'));
 for (const f of failures) console.log(` - ${f.path} -> ${f.status} ${f.note}`);
+await prisma.notification.deleteMany({ where: { createdAt: { gte: TEST_STARTED } } }).catch(() => {});
 await prisma.$disconnect();
 process.exit(failures.length ? 1 : 0);

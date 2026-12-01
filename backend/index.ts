@@ -19,12 +19,22 @@ function departmentRoleKeys(department) {
   const map = {
     'Transport Admin': ['Transport Manager', 'Platform Admin'],
     'Fleet Operations': ['Fleet Operations', 'Fuel Management', 'Fuel Manager'],
+    'Fleet Field Operations': ['Fleet Field Ops', 'Fleet Operations', 'Fleet Field Operations'],
     'Tracking Operations': ['Tracking', 'Tracking Operations'],
-    'Loading Operations': ['Loading', 'Loading Operations'],
+    'Loading Operations': ['Loading', 'Loading Operations', 'Partner Loader'], // LOADER-LOGIN
     'Lubricant': ['Lubricant', 'Lubricant Manager', 'Lubricant Operations', 'Fuel Manager'],
     'Fuel Management': ['Fleet Operations', 'Fuel Manager', 'Lubricant'],
-    'Engineering and Maintenance': ['Engineering'],
-    'Parts and Store': ['Parts & Store', 'Parts and Store', 'Inventory', 'Head of Inventory', 'Store Floor Attendant'],
+    // THE WORKSHOP IS "MAINTENANCE" ON THE SIGN-IN FORM (the label the app
+    // sends) and "Engineering" in the database. This map only knew the second
+    // spelling, so a maintainer who picked Maintenance on their credentials was
+    // refused with "none of the accounts belong to Maintenance" — their own
+    // username and password rejected by a label mismatch.
+    'Maintenance': ['Engineering', 'Engineering & Maintenance', 'Engineering and Maintenance', 'Head of Engineering', 'Engineering Manager'],
+    'Engineering and Maintenance': ['Engineering', 'Engineering & Maintenance', 'Engineering and Maintenance'],
+    'Head of Engineering': ['Head of Engineering', 'Engineering Manager'],
+    'Fleet Director': ['Fleet Director', 'MD', 'Managing Director'],
+    'Procurement': ['Procurement', 'Procurement Officer', 'Procurement Manager', 'Procurement Clerk', 'Head of Procurement', 'Purchasing Officer', 'Buyer'],
+    'Parts and Store': ['Parts & Store', 'Parts and Store', 'Inventory', 'Inventory Manager', 'Head of Inventory', 'Store Floor Attendant'],
     'Accounts': ['Accounts', 'Accountant'],
     'HR and Personnel': ['HR', 'HR & Personnel', 'HR and Personnel'],
     'Security': ['Security', 'Gate Security', 'Gate'],
@@ -71,6 +81,20 @@ app.use(
   }),
 );
 app.use(morgan('dev'));
+
+/*
+ * CONDITIONAL READS (performance pass).
+ *
+ * The board polls four lists every ten seconds. Express puts an ETag on each
+ * answer but no Cache-Control, so the browser had no reason to revalidate and
+ * every tick downloaded the rows again — /dashboard/overview alone is 1.8 MB,
+ * twice a minute, per desk. `private, no-cache` keeps the copy per user and
+ * forces a conditional request: unchanged data costs a 304 with no body.
+ */
+app.use('/api', (req: any, res: any, next: any) => {
+  if (req.method === 'GET') res.set('Cache-Control', 'private, no-cache');
+  next();
+});
 const jsonBody = express.json({ limit: '4mb' });
 /*
  * Every route keeps the 4 MB body guard, except the one that carries a
@@ -124,6 +148,18 @@ const PARTNER_API_ALLOW: RegExp[] = [
   // valid session and no way forward. Self-service only (authenticate binds it
   // to req.user); the staff directory and password resets stay shut.
   /^\/api\/users\/me\/password$/, // SELF-SERVICE PASSWORD
+  // A PARTNER'S OWN DIESEL (14 Nov 2026). The routes scope every call to the
+  // caller's company; the desk screen (/fuel-requests/desk) keeps its own
+  // 403 for a partner token, so allowing the prefix exposes no one else's
+  // draws.
+  /^\/api\/fuel-requests(\/|$)/,
+  // A PARTNER'S OWN DRAW ON THE STORE (24 Nov 2026). The two partner routes
+  // scope every call to the caller's company, so one partner never reads
+  // another's asks. The shelf CATALOGUE is the list only — codes, names and
+  // counts, cost-stripped by the route itself; every other /api/inventory verb
+  // stays shut to an external account.
+  /^\/api\/partner\/store-requests(\/|$)/,
+  /^\/api\/inventory$/,
 ];
 const isExternalAccount = (payload: any): boolean => {
   const roles = String(payload?.roles || '')
@@ -296,6 +332,41 @@ async function notify(
 ) {
   const filed = classifyNotification({ category, title, body, audience });
   const actionRoles = meta?.actionRoles ?? [];
+  /**
+   * NOT EVERY ALERT IS FOR EVERYONE.
+   *
+   * A row written without an audience was a broadcast: every department's rail
+   * counted it, so Tracking, HR, Accounts and Lubricant collected badges for
+   * work they do not own. A request is the Transport Manager's to act on, so the
+   * default now names him (and the Platform Admin) instead of shouting to the
+   * whole company. Call sites that DO name a desk still decide their own list.
+   */
+  const scopedAudience = String(audience ?? '').trim() || 'Transport Manager,Platform Admin';
+  // A REPEATED EVENT IS NOT NEWS. The same eventKey on the same record inside a
+  // couple of minutes (a poller re-running, a double click, two desks saving)
+  // used to write a second row — and a second badge. The first row stands.
+  //
+  // STATE THAT IS RE-BROADCAST IS ONE EVENT PER DAY (18 Nov 2026). The asset
+  // registry posts a row every time a truck's or a tail's status is saved, so a
+  // single truck collected 45 rows for the same id — 3,000 rows of "Asset Status
+  // Changed" in the Transport Manager's bell, and a toast for each on every poll.
+  // For those keys the window is the yard's CALENDAR DAY: one row per record per
+  // day. Real events (a request, a decision, a dispensed draw) keep the short
+  // window and have their own record behind them anyway.
+  const repeatWindow = meta?.eventKey && REPEATED_EVENT_KEYS.has(String(meta.eventKey))
+    ? startOfLagosDay()
+    : new Date(Date.now() - 2 * 60 * 1000);
+  if (meta?.eventKey && meta?.refId) {
+    const duplicate = await prisma.notification.findFirst({
+      where: {
+        eventKey: meta.eventKey,
+        refId: meta.refId,
+        createdAt: { gte: repeatWindow },
+      },
+      select: { id: true },
+    });
+    if (duplicate) return duplicate;
+  }
   return prisma.notification.create({
     data: {
       category,
@@ -304,7 +375,7 @@ async function notify(
       severity,
       time: 'Just now',
       read: false,
-      audience: audience ?? null,
+      audience: scopedAudience,
       module: meta?.module || filed.module,
       eventKey: meta?.eventKey ?? null,
       refId: meta?.refId ?? null,
@@ -313,6 +384,21 @@ async function notify(
       actionRequired: actionRoles.length > 0,
     },
   });
+}
+
+/** Notification keys that describe a STATE, not a happening — one row a day. */
+const REPEATED_EVENT_KEYS = new Set([
+  'fleet.head_status',
+  'fleet.tail_status',
+  'tracking.checkpoint',
+  'driver.status',
+]);
+
+/** Midnight at the yard as an instant. Lagos keeps UTC+1 all year, so the day
+ *  begins at 23:00 UTC the evening before. */
+function startOfLagosDay(now: Date = new Date()): Date {
+  const start = new Date(lagosDay(now) + 'T00:00:00.000+01:00');
+  return Number.isNaN(start.getTime()) ? new Date(now.getTime() - 24 * 60 * 60 * 1000) : start;
 }
 
 // Audience-scoped notifications: null = broadcast (legacy rows), otherwise comma-separated roles.
@@ -364,6 +450,358 @@ function unreadForUser(req: any) {
   return { read: false, NOT: { readBy: { has: me } } };
 }
 
+/**
+ * THE BELL SPEAKS ABOUT NOW.
+ *
+ * It used to count every unread row in scope, so a desk that had never opened
+ * its centre carried thousands — Tracking on 1,980 checkpoints — and the number
+ * stopped meaning anything. The bell now counts a row only while it is news
+ * (the last `BELL_WINDOW_DAYS`) or while it still waits on this seat (one of
+ * their roles in actionRoles). Nothing is deleted: the older rows stay in the
+ * centre, they just stop dressing up as new work. The raw total is returned
+ * beside it as `backlog`, so nothing is hidden, only de-emphasised.
+ */
+// ONE DAY, not a week: measured on the live data, a 7-day window still left
+// Tracking with 649 unread checkpoints (its whole backlog is recent), which is
+// the same noise in a smaller box. A bell means "today, or waiting on me".
+const BELL_WINDOW_DAYS = 1;
+const bellCutoffMs = () => Date.now() - BELL_WINDOW_DAYS * 24 * 60 * 60 * 1000;
+/**
+ * THE OVERSIGHT LANES COUNT DECISIONS, NOT HAPPENINGS (17 Nov 2026).
+ *
+ * The Transport Manager is the audience of nearly every row in the system —
+ * every dispatch, every checkpoint, every delivery note names him — so the
+ * "news" half of the rule below handed him 2,235 unread and a bell that read
+ * 99+ for ever. A number that is always 99+ carries no information; his real
+ * approval sat somewhere inside the noise.
+ *
+ * For a decision seat the bell counts ONLY the rows that name his seat in
+ * actionRoles: the partner requests, HOE releases, PO decisions, voucher and
+ * disbursal calls that are his to make. The rest is not deleted and not hidden
+ * — it stays in the notification centre, on the board that produced it — it
+ * simply stops dressing the bell up as work.
+ */
+const DECISION_BELL_ROLES = ['Transport Manager'];
+const isDecisionBell = (held: string[]) =>
+  held.some((role) => DECISION_BELL_ROLES.includes(role));
+/** Is the signed-in reader sitting at a decision seat? Asked in one place. */
+const decisionSeat = (req: any) => isDecisionBell(heldRoles(req));
+
+/**
+ * WHICH DECISION NOTIFICATIONS STILL STAND.
+ *
+ * Counted from the RECORDS, not from the notification history: on the live data
+ * his unread decision rows numbered 1,451, of which 1,005 pointed at dispatches
+ * already Completed — approvals he had long since made. Reading that as work is
+ * what kept the bell at 99+ and buried the one approval that actually needed
+ * him.
+ *
+ * A decision row is the paper trail of an ask, not the ask itself. Once the
+ * record behind it has moved on (the dispatch approved, the requisition handed
+ * over, the return closed) the row is history — it stays in the centre, but it
+ * is not a decision waiting on anybody. This resolves each row against its own
+ * record so the bell and its list agree on what is still open.
+ *
+ * A row with NO record id cannot be resolved, and an unresolvable row is not
+ * work: it used to count while it was under six hours old, which is how a
+ * legacy "Fleet Operations" row with nothing behind it wore the bell (owner
+ * report, 25 Nov 2026). It stays in the centre; it does not badge a rail.
+ */
+async function openDecisionIds(rows: any[]): Promise<Set<string>> {
+  const open = new Set<string>();
+  if (!rows.length) return open;
+
+  const TRIP_KEYS = new Set([
+    'request.submitted',
+    'request.internal',
+    'dispatch.awaiting approval',
+    'gate.remote_return',
+  ]);
+  // Parts requests, from either door the store raises them through, and the
+  // hand-off that moves one line into his queue.
+  const REQ_KEYS = new Set([
+    'engineering.hoe_approved',
+    'engineering.parts_tm_approval',
+    'engineering.parts_submitted',
+    'inventory.restock_requested',
+  ]);
+  // A validated tank draw waits for his authorisation, not for its raiser.
+  // A validated tank draw waits for his authorisation, and so does a draw that
+  // never needed Engineering (operations' own diesel). Both are resolved against
+  // the draw's status, so the number follows the record, not the alert.
+  const FUEL_KEYS = new Set(['fuel.hoe_approved', 'fuel.tm_authorisation']);
+  // A priced purchase order sits on his desk until he approves or queries it.
+  const PO_KEYS = new Set(['procurement.po_submitted']);
+  // A booked receipt sits there until he confirms it (owner report, 25 Nov 2026:
+  // "side bar is showing 3 inbox is showing 0"). This key was NOT modelled, so
+  // it fell through to the "fresh ask" rule below and every "Receipt to confirm"
+  // from the last six hours badged the Procurement rail — long after the receipt
+  // had been confirmed and its PO sat at Procured, with nothing in the inbox.
+  // It is resolved against the PO's own status now, like an approval.
+  const RECEIPT_KEYS = new Set(['procurement.receipt_pending']);
+  const idsFor = (keys: Set<string>) =>
+    rows.filter((r) => keys.has(String(r.eventKey)) && r.refId).map((r) => String(r.refId));
+  const tripIds = idsFor(TRIP_KEYS);
+  const reqIds = idsFor(REQ_KEYS);
+  const fuelIds = idsFor(FUEL_KEYS);
+  const poIds = idsFor(PO_KEYS);
+  const receiptIds = idsFor(RECEIPT_KEYS);
+  /**
+   * A TANK ALERT IS RESOLVED AGAINST THE TANK (owner report, 25 Nov 2026:
+   * "Diesel & Gas shows 5 from low-tank alerts rather than five fuel requests
+   * waiting on me"). A low-tank notice is not a request to approve: it stands
+   * only while THAT tank is still under its own minimum, and only once per
+   * tank. Five notices from one afternoon of pouring are one refill owed, and
+   * once the tank is back above its floor there is nothing on the page to do.
+   */
+  const LOW_TANK_KEYS = new Set(['fuel.low_stock']);
+  const lowTankRows = rows.filter((r) => LOW_TANK_KEYS.has(String(r.eventKey))).length;
+
+  const [trips, requisitions, draws, orders, tanks] = await Promise.all([
+    tripIds.length
+      ? prisma.trip.findMany({ where: { id: { in: tripIds } }, select: { id: true, status: true } })
+      : Promise.resolve([] as any[]),
+    reqIds.length
+      ? prisma.inventoryRequisition.findMany({
+          where: { OR: [{ id: { in: reqIds } }, { requestGroup: { in: reqIds } }] },
+          select: { id: true, requestGroup: true, status: true },
+        })
+      : Promise.resolve([] as any[]),
+    fuelIds.length
+      ? prisma.fuelRequest.findMany({ where: { id: { in: fuelIds } }, select: { id: true, status: true } })
+      : Promise.resolve([] as any[]),
+    poIds.length || receiptIds.length
+      ? prisma.procurementRequest.findMany({
+          where: { id: { in: [...poIds, ...receiptIds] } },
+          select: { id: true, status: true },
+        })
+      : Promise.resolve([] as any[]),
+    lowTankRows
+      ? prisma.lubricantStock.findMany({
+          select: { id: true, fuelType: true, quantity: true, minLevel: true },
+        })
+      : Promise.resolve([] as any[]),
+  ]);
+  const tripStatus = new Map<string, string>(trips.map((t: any) => [String(t.id), String(t.status || '')]));
+  const drawOpen = new Set<string>(
+    (draws as any[])
+      .filter((d) => ['Requested', 'HOE Approved'].includes(String(d.status)))
+      .map((d) => String(d.id)),
+  );
+  const poOpen = new Set<string>(
+    (orders as any[])
+      .filter((o) => String(o.status) === 'Awaiting TM Approval')
+      .map((o) => String(o.id)),
+  );
+  const receiptOpen = new Set<string>(
+    (orders as any[])
+      .filter((o) => String(o.status) === 'Awaiting Receipt Approval')
+      .map((o) => String(o.id)),
+  );
+  /** Is each tank still under its own floor? By id, and by the fuel it names. */
+  const tankLowById = new Map<string, boolean>();
+  const tankLowByType = new Map<string, boolean>();
+  for (const tank of tanks as any[]) {
+    const low = Number(tank.quantity ?? 0) < Number(tank.minLevel ?? 0);
+    tankLowById.set(String(tank.id), low);
+    tankLowByType.set(String(tank.fuelType), low);
+  }
+  const reqOpen = new Set<string>();
+  for (const req of requisitions as any[]) {
+    if (String(req.status) !== 'Awaiting Admin Approval') continue;
+    reqOpen.add(String(req.id));
+    if (req.requestGroup) reqOpen.add(String(req.requestGroup));
+  }
+
+  /** Still waiting at the desk each key names. */
+  const STILL_WAITING: Record<string, string[]> = {
+    // The partner's request has not been decided yet.
+    'request.submitted': ['Requested', 'Submitted'],
+    // The internal request raised on the partner's behalf, same first approval.
+    'request.internal': ['Requested', 'Submitted'],
+    // Fleet Ops has sent the dispatch back for the manager's final word.
+    'dispatch.awaiting approval': ['Awaiting Approval', 'Pending Approval'],
+    // A return logged outside the gate that he still has to close.
+    'gate.remote_return': ['Returning'],
+  };
+
+  // ONE REQUEST IS ONE DECISION (owner word, 24 Nov 2026). The same record was
+  // told to him more than once (a second line, a re-submit, a repeated alert)
+  // and every row counted: 59 alerts stood for the one requisition still
+  // awaiting his word. The queue is deduped by the record it names, newest row
+  // first, so the number and the list answer "how many requests need me".
+  const seenRecord = new Set<string>();
+  /** One open alert per tank, however many times it went low today. */
+  const seenTank = new Set<string>();
+  const newestFirst = [...rows].sort(
+    (a, b) => new Date(b.createdAt || 0).getTime() - new Date(a.createdAt || 0).getTime(),
+  );
+  for (const row of newestFirst) {
+    const key = String(row.eventKey || '');
+    const ref = String(row.refId || '');
+    if (ref) {
+      const tag = key + '|' + ref;
+      if (seenRecord.has(tag)) continue;
+      seenRecord.add(tag);
+    }
+    if (LOW_TANK_KEYS.has(key)) {
+      // Old rows carry only the fuel name; new ones carry the tank's id too.
+      const fuel = String(row.refLabel || '').trim();
+      const low = ref ? tankLowById.get(ref) : tankLowByType.get(fuel);
+      const tank = fuel || ref;
+      if (low && tank && !seenTank.has(tank)) {
+        seenTank.add(tank);
+        open.add(row.id);
+      }
+      continue;
+    }
+    if (!ref) {
+      // NO RECORD, NO NUMBER. Unresolvable rows are news, never work: the
+      // number beside a department has to be something its page can show.
+      continue;
+    }
+    const waiting = STILL_WAITING[key];
+    if (waiting) {
+      const status = tripStatus.get(ref);
+      // No trip behind the id: it is not a dispatch decision any more.
+      if (status && waiting.includes(status)) open.add(row.id);
+      continue;
+    }
+    if (REQ_KEYS.has(key)) {
+      if (reqOpen.has(ref)) open.add(row.id);
+      continue;
+    }
+    if (FUEL_KEYS.has(key)) {
+      if (drawOpen.has(ref)) open.add(row.id);
+      continue;
+    }
+    if (PO_KEYS.has(key)) {
+      if (poOpen.has(ref)) open.add(row.id);
+      continue;
+    }
+    if (RECEIPT_KEYS.has(key)) {
+      if (receiptOpen.has(ref)) open.add(row.id);
+      continue;
+    }
+    // A KEY WE DO NOT MODEL IS NOT A DECISION ON THIS DESK (owner report,
+    // 25 Nov 2026: "Even same thing with Diesel and Gas the notification is not
+    // working"). The old rule counted any unmodelled key while it was under six
+    // hours old, so every fresh ALERT dressed a rail up as a queue: five tank
+    // low-stock notices badged Diesel & Gas, a rig-conflict notice badged
+    // Tracking, a gate stop badged Gate Security — and the page behind each
+    // number listed no request waiting on him. An alert we cannot resolve is
+    // news: it stays in the notification centre, it does not badge the rail.
+    // A genuinely new kind of ASK must therefore be modelled above (its key and
+    // the statuses that mean it is still waiting), which is the only way its
+    // number can be checked against the record and agree with its page.
+  }
+  return open;
+}
+
+/** The decisions this seat is actually still waiting on (see openDecisionIds). */
+const openForSeat = (req: any, rows: any[]) =>
+  openDecisionIds(rows.filter((row) => waitsOn(row, seatedRoles(req))));
+
+/**
+ * Does this row's badge belong to THIS seat?
+ *
+ * `myRoles` must already be the seat's family (roleFamilyOf), not just its own
+ * strings: a row addressed to "Head of Engineering" was matched against the
+ * Engineering login's bare role `Engineering`, so the department could see the
+ * alert in its centre but never wore the badge — read, correctly, as "the bell
+ * is broken for engineers and procurement" (owner word, 17 Nov 2026).
+ *
+ * A decision seat never uses this rule — its bell is openForSeat.
+ */
+const countsForBell = (row: any, myRoles: string[]) =>
+  waitsOn(row, myRoles) || (row.createdAt ? new Date(row.createdAt).getTime() >= bellCutoffMs() : false);
+
+/**
+ * A DEPARTMENT IS ONE DESK, NOT ONE LOGIN (owner word, 17 Nov 2026).
+ *
+ * Alerts name the seat they want — "Head of Engineering", "Procurement" — but a
+ * department signs in with several spellings, and the Engineering desk account
+ * carries the bare role `Engineering`. Matching the reader's exact role string
+ * meant an alert addressed to his own head of department never reached the
+ * department at all: the bell stayed empty while the work sat waiting.
+ *
+ * A reader now also matches every alias in his own family — same department,
+ * same work — so an engineering alert lands on the engineering seat whichever
+ * of its spellings that account happens to carry.
+ */
+const ROLE_FAMILIES: string[][] = [
+  // ONE LINE PER DESK, and only roles that genuinely share that desk's work.
+  // A generic trade word does NOT belong here: 'Maintenance' was in the
+  // Engineering line and would have pulled any future maintenance seat into
+  // Engineering's alerts. Generic words are now harmless anyway (matching is
+  // token-exact below), but the map stays honest.
+  // Engineering & Maintenance is one desk (the shop floor and its two heads).
+  ['Head of Engineering', 'Engineering Manager', 'Engineering', 'Engineering & Maintenance', 'Engineering and Maintenance'],
+  ['Procurement', 'Head of Procurement', 'Procurement Officer', 'Procurement Manager', 'Procurement Clerk', 'Purchasing Officer', 'Buyer'],
+  ['Parts & Store', 'Parts and Store', 'Inventory', 'Head of Inventory', 'Store Floor Attendant'],
+  // The Diesel & Gas desk: lubricant AND fuel are dispensed by the same team.
+  ['Lubricant', 'Lubricant Manager', 'Lubricant Operations', 'Fuel Manager', 'Fuel Management'],
+  // ONE fleet desk, measured on the live data: the department map mints a
+  // "Fleet Field Operations" account with BOTH 'Fleet Field Ops' and 'Fleet
+  // Operations', and the rows addressed to "Fleet Operations" are the trip
+  // lifecycle notices the yard works. Splitting them would have blinded a
+  // field-only account (11 of 9,514 fleet rows), so they stay one desk. They
+  // are safe to merge now that matching is token-exact: no spelling of another
+  // department can ride in on a shared word.
+  ['Fleet Operations', 'Fleet Ops', 'Fleet Field Ops', 'Fleet Field Operations'],
+  // Every spelling a personnel seat is minted with, including the two the
+  // department map produces ('HR & Personnel', 'HR and Personnel'). Without
+  // them that account missed every plain "HR" row.
+  ['HR', 'Head of HR', 'HR Manager', 'Human Resources', 'HR & Personnel', 'HR and Personnel'],
+  ['Accounts', 'Accountant', 'Accounts Manager'],
+  ['Security', 'Gate Security', 'Gate Guard', 'Gate'],
+  // Deliberately absent: Fleet Director / MD. That is the boardroom's read-only
+  // wall seat, not a desk; putting it in a family would pour operational alerts
+  // into it. It still receives announcements and anything addressed to its id.
+];
+
+/**
+ * Every spelling of this reader's own department.
+ *
+ * WHOLE TOKENS, NEVER SUBSTRINGS (17 Nov 2026): an audience is a comma-joined
+ * list of desk names, so the scope below pins each alias to a token boundary.
+ * Matching `audience contains <alias>` meant any alias that happened to appear
+ * inside another desk's name would hand that desk's alerts to the wrong seat.
+ *
+ * Built ONCE at module load: the same lookup ran on every row of every poll,
+ * and `find` silently took the first family when two shared a spelling.
+ */
+const ROLE_FAMILY_OF: Map<string, string[]> = (() => {
+  const map = new Map<string, string[]>();
+  for (const family of ROLE_FAMILIES) {
+    for (const alias of family) {
+      const seen = map.get(alias);
+      if (seen && seen !== family) {
+        // A spelling in two desks would pour one desk's work into the other.
+        throw new Error(`role '${alias}' belongs to two departments`);
+      }
+      map.set(alias, family);
+    }
+  }
+  return map;
+})();
+
+function roleFamilyOf(held: string[]) {
+  const out = new Set<string>(held);
+  for (const role of held) {
+    const family = ROLE_FAMILY_OF.get(role);
+    if (family) family.forEach((alias) => out.add(alias));
+  }
+  return [...out];
+}
+
+/** The seat's own roles plus every spelling its desk answers to. */
+const seatedRoles = (req: any) => roleFamilyOf(heldRoles(req));
+
+/** Does this row name one of my desk's spellings as the seat that must act? */
+const waitsOn = (row: any, myRoles: string[]) =>
+  (row.actionRoles || []).some((role: string) => myRoles.includes(role));
+
 async function notificationScope(req: any) {
   const role: string = req.user?.role || '';
   if (role === 'Customer Portals (External)') {
@@ -377,16 +815,57 @@ async function notificationScope(req: any) {
       return { OR: [{ audience: null }, { audience: { contains: companyTag } }, { audience: { equals: 'Partner' } }] };
     }
     return { OR: [{ audience: null }, { audience: { contains: 'Partner' } }] };
-  }  const held = (Array.isArray(req.user?.roles) ? req.user.roles : [role]).filter(Boolean);
+  }
+  // heldRoles() rather than the raw array: an empty/stale `roles` list left the
+  // reader scoped to nothing but chat rows, which reads as a dead bell.
+  let held = heldRoles(req);
+  // A TOKEN CAN OUTLIVE THE ACCOUNT'S SHAPE (17 Nov 2026): signed before the
+  // role was carried, or with nothing in `roles`. The scope then matched nothing
+  // but chat rows — a dead bell while the desk had approvals waiting. Read the
+  // seat from the account itself before deciding the reader has no roles.
+  if (!held.length && req.user?.id) {
+    try {
+      const seat = await prisma.user.findUnique({ where: { id: String(req.user.id) }, select: { role: true, roles: true } });
+      held = [String(seat?.role || ''), ...String(seat?.roles || '').split(',')]
+        .map((r: string) => r.trim())
+        .filter(Boolean);
+    } catch {
+      /* the token's word stands */
+    }
+  }
   // One OR per held role: joining them into 'A|B' asked the database for a
   // literal 'A|B' substring, which no audience contains — multi-role staff
   // silently missed every notification.
   // Chat notifications target USERS by id in the audience list, so the reader
   // also matches on their own id — one comma-delimited list per row.
+  //
+  // LEGACY BROADCASTS ARE NOT A DEPARTMENT'S WORK. Rows with no audience used
+  // to reach every rail, which is why unrelated desks wore a badge for a parts
+  // request. They stay visible to the two seats that own the whole board (TM,
+  // Platform Admin); a department now counts only rows that name it.
+  const seesBroadcasts = held.includes('Transport Manager') || held.includes('Platform Admin');
+  // The reader's own roles, plus every alias its department answers to.
+  const audienceRoles = roleFamilyOf(held);
   return {
     OR: [
-      { audience: null },
-      ...held.map((r) => ({ audience: { contains: r } })),
+      ...(seesBroadcasts ? [{ audience: null }] : []),
+      // AN ANNOUNCEMENT IS FOR EVERYONE (Module 8). The rule above is about the
+      // legacy operational rows that badged every desk; an executive broadcast
+      // is addressed to the whole company on purpose, so it is in every feed —
+      // partners included.
+      { category: 'announcement' },
+      // Token-exact: the alias must BE a member of this comma-list, not a
+      // substring of a neighbour's name. Prisma has no "in list" for a joined
+      // column, so this pins both ends and the middle. `startsWith: r + ','`
+      // already covers the ', ' spacing older rows use.
+      ...audienceRoles.flatMap((r) => [
+        { audience: r },
+        { audience: { startsWith: r + ',' } },
+        { audience: { endsWith: ',' + r } },
+        { audience: { endsWith: ', ' + r } },
+        { audience: { contains: ',' + r + ',' } },
+        { audience: { contains: ', ' + r + ', ' } },
+      ]),
       { audience: { contains: String(req.user.id) } },
     ],
   };
@@ -644,6 +1123,34 @@ app.post('/api/auth/login', async (req, res) => {
 });
 
 
+/**
+ * HEAL A STALE SESSION.
+ *
+ * A 30-day token can outlive the account it was signed for: an account that had
+ * no `roles` list, a seat whose role was corrected afterwards. The client calls
+ * this once on boot, so a session that would otherwise scope the reader to
+ * nothing (and leave the Transport Manager's bell empty while approvals wait)
+ * re-signs itself from the account as it stands today. No password, no logout.
+ */
+app.post('/api/auth/refresh', authenticate, async (req: any, res) => {
+  try {
+    const user = await prisma.user.findUnique({ where: { id: String(req.user?.id || '') } });
+    if (!user || user.status !== 'Active') {
+      return res.status(401).json({ error: 'This session is no longer valid — sign in again.' });
+    }
+    const rolesArr = String(user.roles || '').split(',').map((r: string) => r.trim()).filter(Boolean);
+    const allRoles = Array.from(new Set([user.role, ...rolesArr]));
+    const token = jwt.sign(
+      { id: user.id, email: user.email, role: user.role, roles: allRoles, name: user.name },
+      JWT_SECRET,
+      { expiresIn: '30d' },
+    );
+    res.json({ token, user: userPayload(user) });
+  } catch {
+    res.status(500).json({ error: 'Could not refresh the session.' });
+  }
+});
+
 app.post('/api/auth/logout', authenticate, async (req: any, res) => {
   try {
     await prisma.loginReport.create({
@@ -867,18 +1374,102 @@ app.patch('/api/users/:id', authenticate, authorize('Transport Manager', 'Platfo
   }
 });
 
-app.delete('/api/users/:id', authenticate, authorize('Transport Manager', 'Platform Admin'), async (req, res) => {
-  // HARD delete per the TM's ruling: "delete" must leave no trace, so the
-  // address can be re-created immediately. Nothing references a user by foreign
-  // key (trips, logs and audits store names/ids as plain strings), so operational
-  // history survives untouched; only the account row and its sign-in reports go.
+/**
+ * DELETE AN ACCOUNT — AND SAY WHO DID IT (17 Nov 2026).
+ *
+ * "Delete must leave no trace" met the Transport Manager's need to re-create an
+ * address at once, but it also meant NOBODY could ever answer "who deleted this
+ * account?": the row went, its sign-in reports went with it, and no audit line
+ * was written. Shula has been chasing exactly that, and Module 8 is explicit —
+ * the record must be append-only, never quietly erased.
+ *
+ * So the account still goes (the address is free again the same second), and:
+ *   • an AuditLog row names the person who pressed delete, the account, its role,
+ *     the browser and the IP;
+ *   • the sign-in reports STAY. They are history, not the account.
+ */
+app.delete('/api/users/:id', authenticate, authorize('Transport Manager', 'Platform Admin'), async (req: any, res) => {
   try {
-    await prisma.loginReport.deleteMany({ where: { userId: req.params.id } }).catch(() => {});
-    await prisma.user.delete({ where: { id: req.params.id } });
+    const target: any = await prisma.user.findUnique({
+      where: { id: req.params.id },
+      select: { id: true, name: true, email: true, role: true, roles: true },
+    });
+    if (!target) return res.status(404).json({ error: 'User not found' });
+    const actor = String(req.user?.name || req.user?.email || 'Unknown');
+    if (target.id === req.user?.id) {
+      return res.status(400).json({ error: 'You cannot delete the account you are signed in with.' });
+    }
+    await prisma.auditLog
+      .create({
+        data: {
+          user: actor,
+          module: 'Accounts',
+          action: 'Deleted Account',
+          record: target.email + ' — ' + target.name + ' (' + target.role + ')',
+          device: String(req.headers?.['user-agent'] || 'Web').slice(0, 180),
+          ip: String(req.headers?.['x-forwarded-for'] || req.socket?.remoteAddress || '—')
+            .split(',')[0]
+            .trim(),
+        },
+      })
+      .catch(() => {});
+    await prisma.user.delete({ where: { id: target.id } });
     res.status(204).end();
   } catch (e: any) {
     if (String(e?.code) === 'P2025') return res.status(404).json({ error: 'User not found' });
     throw e;
+  }
+});
+
+/**
+ * EXECUTIVE BROADCAST (Module 8, third bullet): a one-way announcement to every
+ * active account at once. Not a thread — nobody replies to it; it lands in each
+ * person's notification centre and is readable by partners too.
+ */
+app.post('/api/broadcasts', authenticate, authorize('Transport Manager', 'Platform Admin'), async (req: any, res) => {
+  try {
+    const title = String(req.body?.title || '').trim();
+    const body = String(req.body?.body || '').trim();
+    if (!title) return res.status(400).json({ error: 'An announcement needs a subject.' });
+    if (!body) return res.status(400).json({ error: 'An announcement needs a message.' });
+    // WHO SAID IT (17 Nov 2026). An executive broadcast is a person speaking to
+    // the whole company; without a sender the recipient read an unattributed
+    // pronouncement and had to guess whose word it was. The sender's own name is
+    // stamped on the row and shown wherever the announcement is shown.
+    const senderName =
+      String(req.user?.name || req.user?.email || '').trim().slice(0, 120) || null;
+    const row = await prisma.notification.create({
+      data: {
+        category: 'announcement',
+        title: title.slice(0, 160),
+        body: body.slice(0, 2000),
+        time: 'Just now',
+        severity: String(req.body?.severity || 'info'),
+        module: 'Communication',
+        eventKey: 'communication.broadcast',
+        actionRequired: false,
+        actionRoles: [],
+        audience: null,
+        senderName,
+      } as any,
+    });
+    await prisma.auditLog
+      .create({
+        data: {
+          user: String(req.user?.name || req.user?.email || 'Unknown'),
+          module: 'Communication',
+          action: 'Sent Broadcast',
+          record: title.slice(0, 160),
+          device: String(req.headers?.['user-agent'] || 'Web').slice(0, 180),
+          ip: String(req.headers?.['x-forwarded-for'] || req.socket?.remoteAddress || '—')
+            .split(',')[0]
+            .trim(),
+        },
+      })
+      .catch(() => {});
+    res.status(201).json(row);
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
   }
 });
 
@@ -1049,6 +1640,10 @@ app.post('/api/trips', authenticate, authorize('Platform Admin', 'Transport Mana
     // 'Requested' and waits for the Transport Manager.
     status: isPartner ? 'Requested' : (req.body.status || (raisedForPartner ? 'Requested' : 'Draft')),
   };
+  // THE CLOCK THE TRANSPORT MANAGER READS. `createdAt` is when the row was
+  // first typed (by Fleet Ops, tracking, a partner or himself); what he needs is
+  // when Fleet Ops SENT it to him. Stamped on every arrival in his queue.
+  if (data.status === 'Awaiting Approval') data.tmRequestedAt = new Date();
   // Who raised it travels on the row's own cost sheet (the same JSON the
   // approvals live on), so the audit trail survives without a new column.
   if (raisedForPartner) {
@@ -1166,17 +1761,12 @@ app.patch('/api/trips/:id', authenticate, authorize('Platform Admin', 'Transport
     // A partner may clear the TM's note once they have corrected the request.
     'partnerNote',
   ];
-  // A partner owns a request until a truck is actually committed to it. That
-  // covers fresh requests, TM-seen requests (no truck yet) and requests waiting
-  // on the final dispatch approval.
-  const PARTNER_EDITABLE_STATUSES = [
-    // Everything up to transit. The partner owns the request until the truck is
-    // on the road: once the TM approves or schedules it, a wrong loading yard or
-    // destination is still the customer's to correct (the edit reopens the
-    // request to Requested, so his approval is given again, deliberately).
-    'Requested', 'Draft', 'Awaiting Approval', 'Approved', 'Approved for Dispatch', 'Scheduled',
-  ];
-  let partnerReopensRequest = false;
+  // NOTHING PAST APPROVAL (owner word, 17 Nov 2026: "after approval no delete
+  // or edit it instead the TM will return it back"). An approved request is the
+  // yard's commitment; the partner's hands come off it. If it must change, the
+  // Transport Manager returns it — it lands back as Requested with his note and
+  // editing opens again.
+  const PARTNER_EDITABLE_STATUSES = ['Requested', 'Draft', 'Awaiting Approval'];
   if (isPartner) {
     const existing = await prisma.trip.findUnique({ where: { id: req.params.id } });
     if (!existing) return res.status(404).json({ error: 'Request not found' });
@@ -1185,14 +1775,12 @@ app.patch('/api/trips/:id', authenticate, authorize('Platform Admin', 'Transport
       return res.status(403).json({ error: 'You can only modify requests raised by your own company.' });
     }
     if (!PARTNER_EDITABLE_STATUSES.includes(existing.status)) {
-      return res
-        .status(403)
-        .json({ error: 'This request can no longer be modified — it has already been dispatched.' });
+      return res.status(403).json({
+        error: ['Requested', 'Draft', 'Awaiting Approval'].includes(existing.status)
+          ? 'This request can no longer be modified.'
+          : 'This request has already been approved — it can no longer be changed here. Ask the Transport Manager to return it to you, and then edit it.',
+      });
     }
-    // A correction on a request the TM has only SEEN puts it back in his queue
-    // as a fresh request, with no stale approval stamp advertising a dispatch
-    // that never happened.
-    partnerReopensRequest = ['Approved', 'Approved for Dispatch'].includes(existing.status);
   }
 
   // Explicitly prevent overriding ID or timestamps; drop client-only fields the Trip model
@@ -1206,14 +1794,13 @@ app.patch('/api/trips/:id', authenticate, authorize('Platform Admin', 'Transport
   for (const key of ALLOWED_TRIP_FIELDS) {
     if (raw[key] !== undefined) data[key] = raw[key];
   }
+  // SENT, NOT CREATED: the instant the request enters the TM's queue. A
+  // send-back and re-send stamps a new one, so he sees how long THIS version
+  // has been waiting.
+  if (data.status === 'Awaiting Approval') data.tmRequestedAt = new Date();
   // loadingSite is a String column; a list payload is joined, never rejected.
   if (Array.isArray(data.loadingSite)) {
     data.loadingSite = data.loadingSite.filter(Boolean).join(', ') || null;
-  }
-  if (partnerReopensRequest) {
-    data.status = 'Requested';
-    data.approvedAt = null;
-    data.dispatchedAt = null;
   }
   const before = await prisma.trip.findUnique({ where: { id: req.params.id } });
   // A DECLINED request is CLOSED. No later action may move it back onto the
@@ -1799,16 +2386,61 @@ app.delete('/api/trips/:id', authenticate, async (req: any, res) => {
   if (!trip) return res.status(404).json({ error: 'Trip not found' });
   const isPartner = req.user.role === 'Customer Portals (External)';
   if (isPartner) {
-    // Partners may withdraw their OWN request until a truck is committed — or
-    // clear a declined one off their list. A dispatched run stays in history.
+    // A PARTNER WITHDRAWS; IT DOES NOT ERASE (owner word, 17 Nov 2026). The row
+    // used to be deleted outright, so the Transport Manager's list simply lost
+    // the request with no trace of who pulled it. It now stays, marked "Deleted
+    // by Partner", and only while the ask is still un-approved — once the TM has
+    // approved it, the partner may not delete it either (he returns it instead).
     const partnerName = await partnerCompanyForUser(req.user.id, req.user.email, req.user.role);
-    if (
-      !samePartnerCompany(trip.customer, partnerName) ||
-      !['Requested', 'Draft', 'Awaiting Approval', 'Approved', 'Approved for Dispatch', 'Stopped'].includes(trip.status)
-    ) {
-      return res.status(403).json({ error: 'Only pending requests you created can be deleted.' });
+    if (!samePartnerCompany(trip.customer, partnerName)) {
+      return res.status(403).json({ error: 'You can only withdraw requests raised by your own company.' });
     }
-  } else if (req.user.role !== 'Platform Admin') {
+    // A PARTNER MAY PULL AN ORDER UNTIL A TRUCK IS ON IT (Fortune, 20 Nov 2026,
+    // on Saba's order): the hold used to end at the Transport Manager's first
+    // read, so an acknowledged request with no vehicle yet could only be
+    // cancelled by staff. Seen requests are now the partner's to withdraw too —
+    // but the moment Fleet Ops assigns a truck or a driver the request belongs
+    // to the yard, and only the TM can cancel it.
+    // A DECLINED one can always be cleared off their list: already closed, not
+    // an approval being undone.
+    const status = String(trip.status);
+    if (!['Requested', 'Draft', 'Approved', 'Approved for Dispatch', 'Awaiting Approval', 'Stopped'].includes(status)) {
+      return res.status(403).json({
+        error: 'This request is already on the road — ask the Transport Manager to cancel it.',
+      });
+    }
+    // A fresh request is written with truckReg/driverName = 'Unassigned', so a
+    // placeholder is an empty slot — not an assignment. Trip has no headId
+    // column; the crew lives in these three fields.
+    const placeholder = (v: any) => !v || /^(unassigned|tbd)$/i.test(String(v).trim());
+    const crewed = Boolean(trip.driverId) ||
+      !placeholder(trip.truckReg) || !placeholder(trip.driverName);
+    if (status !== 'Stopped' && crewed) {
+      return res.status(403).json({
+        error: 'A truck or driver is already assigned to this request — ask the Transport Manager to cancel it.',
+      });
+    }
+    const withdrawn = await prisma.trip.update({
+      where: { id: trip.id },
+      data: {
+        status: 'Deleted by Partner',
+        partnerNote: trip.partnerNote ? trip.partnerNote : null,
+      },
+    });
+    // The Transport Manager hears it, so a request that disappears from the
+    // partner's desk is a visible withdrawal on his, never a missing row.
+    try {
+      await notify('Partners', 'Request withdrawn by partner',
+        dispatchRef(trip.id) + ' • ' + (trip.customer || 'Partner') + ' withdrew ' +
+          (trip.cargo || 'the request') + (trip.dropoff ? ' to ' + trip.dropoff : '') +
+          ' before a truck was assigned.',
+        'info', 'Transport Manager,Fleet Operations,Platform Admin',
+        { module: 'Partners', eventKey: 'partner.request_withdrawn', refId: trip.id, refLabel: dispatchRef(trip.id) });
+    } catch (_) { /* the withdrawal stands even if the alert fails */ }
+    res.json(withdrawn);
+    return;
+  }
+  if (req.user.role !== 'Platform Admin') {
     return res.status(403).json({ error: 'Forbidden: Insufficient privileges' });
   }
   await prisma.trip.delete({ where: { id: req.params.id } });
@@ -1856,7 +2488,7 @@ app.post('/api/work-orders', authenticate, authorize('Engineering', 'Engineering
   const defect = String(req.body?.defect || '').trim();
   if (!truckReg) return res.status(400).json({ error: 'Name the truck this job is for.' });
   if (!defect) return res.status(400).json({ error: 'Log the defect the workshop must fix.' });
-  const ALLOWED_WO_FIELDS = ['truckReg', 'defect', 'category', 'priority', 'mechanic', 'reportedBy', 'cost', 'notes', 'status', 'severity', 'inspectedBy', 'startedAt', 'estimatedReadyAt', 'completedAt'];
+  const ALLOWED_WO_FIELDS = ['truckReg', 'defect', 'category', 'priority', 'mechanic', 'reportedBy', 'cost', 'notes', 'status', 'severity', 'inspectedBy', 'startedAt', 'estimatedReadyAt', 'completedAt', 'odometer', 'diagnosis', 'actionTaken', 'qaSignedOff', 'qaBy', 'qaAt'];
   const data: any = {};
   for (const key of ALLOWED_WO_FIELDS) if (req.body?.[key] !== undefined) data[key] = req.body[key];
   res.json(await prisma.workOrder.create({ data }));
@@ -1885,6 +2517,13 @@ const ENGINEERING_REPAIR_DONE_ROLES = [
 ];
 /** Writing a truck/tail back to Available is the fleet side's act, not the workshop's. */
 const ENGINEERING_RELEASE_ROLES = [
+  // The workshop frees its own trucks through "Make Available" — that is the one
+  // button on a grounded truck, for the floor and for the Head alike.
+  'Engineering',
+  'Engineering & Maintenance',
+  'Engineering and Maintenance',
+  'Head of Engineering',
+  'Engineering Manager',
   'Transport Manager',
   'Platform Admin',
   'Fleet Operations',
@@ -1895,7 +2534,7 @@ const ENGINEERING_RELEASE_ROLES = [
 app.patch('/api/work-orders/:id', authenticate, authorize('Engineering', 'Engineering & Maintenance', 'Engineering and Maintenance', 'Head of Engineering', 'Engineering Manager', 'Platform Admin', 'Transport Manager', 'Fleet Field Ops', 'Fleet Field Operations'), async (req, res) => {
   // Same whitelist as create — an unknown field in an update payload must
   // correct the job, not kill the save with a Prisma 500.
-  const ALLOWED_WO_FIELDS = ['truckReg', 'defect', 'category', 'priority', 'mechanic', 'reportedBy', 'cost', 'notes', 'status', 'severity', 'inspectedBy', 'startedAt', 'estimatedReadyAt', 'completedAt'];
+  const ALLOWED_WO_FIELDS = ['truckReg', 'defect', 'category', 'priority', 'mechanic', 'reportedBy', 'cost', 'notes', 'status', 'severity', 'inspectedBy', 'startedAt', 'estimatedReadyAt', 'completedAt', 'odometer', 'diagnosis', 'actionTaken', 'qaSignedOff', 'qaBy', 'qaAt'];
   if (req.body?.cost !== undefined && (!Number.isFinite(Number(req.body.cost)) || Number(req.body.cost) < 0)) {
     return res.status(400).json({ error: 'cost must be a non-negative number' });
   }
@@ -1904,6 +2543,28 @@ app.patch('/api/work-orders/:id', authenticate, authorize('Engineering', 'Engine
   }
   const data: any = {};
   if (req.body?.status === 'Completed' && !req.body?.completedAt) data.completedAt = new Date();
+  /**
+   * THE QA SIGN-OFF, WRITTEN BY THE SERVER.
+   *
+   * A repair that closes carries the name of whoever signed it and the moment
+   * they did - the last line of the maintenance log. A Transport Manager
+   * override is not a repair verdict, so it does not stamp one.
+   */
+  if (req.body?.status === 'Completed') {
+    // THE WORKSHOP'S SIGNATURE, whoever pressed the button. "Make Available"
+    // frees the truck and closes the repair in one act, with or without parts
+    // behind it — so a forced release by the floor still carries its QA line.
+    // The Transport Manager's own override is not a repair verdict and does not.
+    const stampHeld: string[] = Array.isArray((req.user as any).roles)
+      ? (req.user as any).roles
+      : [req.user.role];
+    const signedByWorkshop = stampHeld.some((r) => ENGINEERING_REPAIR_DONE_ROLES.includes(r));
+    if (signedByWorkshop) {
+      data.qaSignedOff = true;
+      data.qaBy = actingUser(req);
+      data.qaAt = new Date();
+    }
+  }
   for (const key of ALLOWED_WO_FIELDS) if (req.body?.[key] !== undefined) data[key] = req.body[key];
 
   /**
@@ -1922,7 +2583,12 @@ app.patch('/api/work-orders/:id', authenticate, authorize('Engineering', 'Engine
    */
   if (req.body?.status === 'Completed') {
     const held: string[] = Array.isArray((req.user as any).roles) ? (req.user as any).roles : [req.user.role];
-    const mayOverride = held.includes('Transport Manager') || held.includes('Platform Admin');
+    const mayOverride =
+      held.includes('Transport Manager') ||
+      held.includes('Platform Admin') ||
+      // The floor frees the truck; the parts do not disappear — they are put to
+      // the Transport Manager for approval through Procurement.
+      held.some((r) => ENGINEERING_REPAIR_DONE_ROLES.includes(r));
     /**
      * MAINTENANCE DOES NOT RELEASE A TRUCK.
      *
@@ -1970,11 +2636,31 @@ app.patch('/api/work-orders/:id', authenticate, authorize('Engineering', 'Engine
         });
       }
       if (!reason) return res.status(400).json({ error: 'An override needs a reason on the record.' });
+      // THE PARTS DO NOT VANISH WITH THE TRUCK. They stay in the chain: raised
+      // for the Transport Manager's approval, so Procurement is told what the
+      // workshop still needs while the truck earns.
       await prisma.inventoryRequisition.updateMany({
         where: { id: { in: outstanding.map((r: any) => r.id) } },
-        data: { status: 'Deferred', decisionNote: `Deferred by ${req.user?.name || 'the Transport Manager'} — ${reason}` },
+        data: {
+          status: 'Awaiting Admin Approval',
+          decisionNote: `${req.user?.name || 'The workshop'} freed the truck ahead of these parts — ${reason}`,
+        },
       });
-      const stamp = `Released ahead of ${outstanding.length} part${outstanding.length === 1 ? '' : 's'} (${outstanding.map((r: any) => r.part).join(', ')} deferred): ${reason}`;
+      await notify(
+        'Inventory',
+        'Parts needed for a released truck',
+        `${outstanding.map((r: any) => r.part).join(', ')} on ${wo?.truckReg}: the workshop freed the truck and sent these to the Transport Manager for approval.`,
+        'warning',
+        'Procurement,Head of Inventory,Transport Manager,Engineering',
+        {
+          module: 'Inventory',
+          eventKey: 'inventory.parts_after_release',
+          refId: outstanding[0]?.requestGroup || outstanding[0]?.id,
+          refLabel: wo?.truckReg,
+          actionRoles: ['Transport Manager', 'Procurement'],
+        },
+      );
+      const stamp = `Truck freed ahead of ${outstanding.length} part${outstanding.length === 1 ? '' : 's'} (${outstanding.map((r: any) => r.part).join(', ')} sent to Procurement for the Transport Manager): ${reason}`;
       data.notes = [wo?.notes, stamp].filter(Boolean).join('\n');
       overrode = true;
     }
@@ -2037,14 +2723,15 @@ app.get('/api/engineering/technicians', authenticate, async (req: any, res) => {
 });
 
 /*
- * Inspecting a returning truck is the DEPARTMENT's core operation: the workshop
- * and the yard crew walk it, and the Head of Engineering / Engineering Manager
- * sign a check-up as well — the Head is maintenance's own head, and the check-up
- * is the only door through which a returned defect reaches the workshop. The
+ * Inspecting a returning truck is the DEPARTMENT's SHOP FLOOR work: the workshop
+ * and the yard crew walk it, and the Engineering Manager signs a check-up. The
+ * Head of Engineering oversees the workshop — he does not inspect trucks, so he
+ * is not on this list and his portal does not carry a Check-up Queue. The
  * Transport Manager used to be on this list, which is why his board offered an
  * Inspect button on all 43 returning trucks; oversight reads the verdict, it
  * does not produce one.
  */
+// HOE-RUNS-CHECKUP: the Head of Engineering runs check-ups and closes repairs too.
 app.post('/api/engineering/inspections', authenticate, authorize('Engineering', 'Engineering & Maintenance', 'Engineering and Maintenance', 'Head of Engineering', 'Engineering Manager', 'Platform Admin', 'Fleet Field Ops', 'Fleet Field Operations'), async (req: any, res) => {
   const headId = String(req.body?.headId || '').trim() || null;
   const tailId = String(req.body?.tailId || '').trim() || null;
@@ -2114,6 +2801,11 @@ app.post('/api/engineering/inspections', authenticate, authorize('Engineering', 
         status: 'Reported',
         severity: severity || null,
         inspectedBy: inspectedBy || by,
+        // The odometer read at the check-up, when the workshop noted it.
+        odometer:
+          Number.isFinite(Number(req.body?.odometer)) && Number(req.body?.odometer) > 0
+            ? Math.trunc(Number(req.body.odometer))
+            : null,
       },
     });
     let group: string | null = null;
@@ -2131,6 +2823,9 @@ app.post('/api/engineering/inspections', authenticate, authorize('Engineering', 
             quantity: Math.trunc(Number(p.quantity)),
             reason: defect,
             unitCost: Number(p.unitCost) || 0,
+            // Parts found at a check-up walk the same chain as any other
+            // request: raised by maintenance, decided by the Head of
+            // Engineering, authorized by the Transport Manager.
             status: 'Awaiting HOE Review',
             requestGroup: group,
             description: defect,
@@ -3143,10 +3838,14 @@ if (entry.type === 'Departure' && (entry.truckReg || entry.driver)) {
     // company (Partner:<Company>) instead of the bare 'Partner' word, so the
     // partner sees its truck's gate departures and returns. Transport Manager
     // regains its space (TransportManager matched nobody).
-    const gateAudience = ['Fleet Operations', 'Security', 'Transport Manager'];
+    // THE GATE ENTRY IS THE RECORD. Security logged it, the gate log holds it,
+    // and the trip's own status notice already fires. Re-announcing every
+    // departure and return put 250 routine rows in Security's bell. The partner
+    // still hears about its own truck, because it has no gate screen to watch.
     const gateTrip = entry.tripId ? await prisma.trip.findUnique({ where: { id: entry.tripId }, select: { customer: true } }).catch(() => null) : null;
-    if (gateTrip?.customer) gateAudience.push('Partner:' + gateTrip.customer);
-    void notify('Security', entry.type === 'Return' ? 'Gate Return Logged' : 'Gate Departure Logged', `Truck ${entry.truckReg} (${entry.driver}) — ${entry.type} logged at the gate.`, 'info', gateAudience.join(','), { module: 'Gate Security', eventKey: entry.type === 'Return' ? 'gate.return' : 'gate.departure', refId: entry.tripId ?? entry.id, refLabel: entry.truckReg });
+    if (gateTrip?.customer) {
+      void notify('Security', entry.type === 'Return' ? 'Gate Return Logged' : 'Gate Departure Logged', `Truck ${entry.truckReg} (${entry.driver}) — ${entry.type} logged at the gate.`, 'info', 'Partner:' + gateTrip.customer, { module: 'Gate Security', eventKey: entry.type === 'Return' ? 'gate.return' : 'gate.departure', refId: entry.tripId ?? entry.id, refLabel: entry.truckReg });
+    }
   res.json(entry);
 });
 
@@ -3321,16 +4020,52 @@ function parseLoadingStamp(value) {
   const d = new Date(raw.replace(/, /, ' '));
   return Number.isNaN(d.getTime()) ? null : d;
 }
+/**
+ * Is this stamp on the yard's calendar day as `now`?
+ *
+ * The diesel figures used to answer "today" with the SERVER's midnight
+ * (`setHours(0,0,0,0)`), so a UTC box started the day at 01:00 in Lagos and the
+ * module, the dashboard and the wall could each count a different day's pours.
+ * One rule, the yard's: compare Lagos calendar keys.
+ */
+const isLagosToday = (value: any, now: Date = new Date()) => {
+  if (!value) return false;
+  const d = value instanceof Date ? value : new Date(value);
+  return !Number.isNaN(d.getTime()) && lagosDay(d) === lagosDay(now);
+};
 /** The yard's calendar day: an evening arrival is today in Lagos, not UTC's tomorrow. */
 function loadingDayOf(value) {
   const d = value instanceof Date ? value : parseLoadingStamp(value);
   return d ? lagosDay(d) : null;
 }
 function heldRoles(req) {
-  const roles: string[] = Array.isArray(req?.user?.roles) ? req.user.roles : [];
+  // A TOKEN CAN ARRIVE WITH NOTHING IN `roles` — or with it as a string, from an
+  // older sign-in. Reading only the array left the seat with no roles at all,
+  // which is how the Transport Manager's bell came back empty while the desk
+  // had 22 alerts waiting (17 Nov 2026). The single `role` is always carried.
+  const raw: any = req?.user?.roles;
+  const roles: string[] = (Array.isArray(raw) ? raw : typeof raw === 'string' ? raw.split(',') : [])
+    .map((r: any) => String(r || '').trim())
+    .filter(Boolean);
   const single = String(req?.user?.role || '').trim();
   return single && !roles.includes(single) ? [...roles, single] : roles;
 }
+
+/**
+ * WHO DECIDES A REQUEST — stated ONCE.
+ *
+ * Procurement kept breaking because this rule was re-typed at every route: a
+ * decide-list here, an inline array there, a screen-side condition somewhere
+ * else. The copies drifted, so a fix to one left the others deciding.
+ *
+ * The chain is: a desk RAISES, the Head of Engineering VALIDATES the ask, the
+ * Transport Manager AUTHORIZES the spend, the store EXECUTES the handover. Only
+ * the authorization step is money, and it is the Transport Manager's (with the
+ * Platform Admin as the platform owner). Every authorize/reject route asks this
+ * function instead of writing its own list.
+ */
+const REQUEST_AUTHORIZE_ROLES = ['Transport Manager', 'Platform Admin'];
+const canAuthorizeRequest = (req: any) => heldRoles(req).some((r) => REQUEST_AUTHORIZE_ROLES.includes(r));
 function isPartnerLoader(req) {
   return heldRoles(req).includes('Partner Loader');
 }
@@ -3412,11 +4147,14 @@ async function driverPhoneBy() {
  * A dispatch Security has not logged out yet is NOT moved by a yard click — the
  * gate owns the departure — but the load is recorded either way.
  */
-async function moveLoadedAtSite(trip, site: string) {
+async function moveLoadedAtSite(trip, site: string, loggedBy?: string) {
   const key = siteKey(site);
   const siblings = await prisma.trackingCheckpoint.findMany({ where: { tripId: trip.id } });
-  const already = siblings.find((cp: any) => String(cp.leg).trim().toLowerCase() === 'loading' && siteKey(cp.location) === key);
-  if (!already) await prisma.trackingCheckpoint.create({ data: { tripId: trip.id, location: site, leg: 'Loading' } });
+  const already: any = siblings.find((cp: any) => String(cp.leg).trim().toLowerCase() === 'loading' && siteKey(cp.location) === key);
+  if (!already)
+    await prisma.trackingCheckpoint.create({
+      data: { tripId: trip.id, location: site, leg: 'Loading', loggedBy: loggedBy || null },
+    });
   const undispatched = String(trip.status || '').trim() === 'Scheduled';
   const next = undispatched ? null : statusFromLeg(trip.status, 'Loading');
   if (!next) return { status: trip.status, statusMoved: false, undispatched };
@@ -3523,6 +4261,27 @@ app.get('/api/loading-site', authenticate, authorize(...LOADING_SITE_ROLES), asy
 
     const phoneOf = await driverPhoneBy();
     for (const row of waiting) row.driverPhone = phoneOf(row.driverName);
+    // LOADING-CAP-LABEL (27 Nov 2026): the yard names a truck head by its cap
+    // number, like every other board — "P039 (RJA345XA)", not the bare plate or
+    // "plate / tail" (the tail has its own line). Done here so every app version
+    // shows it without a client-side truck lookup.
+    {
+      const capKey = (v: string) => String(v ?? '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+      const trucks = await prisma.truck.findMany({ select: { registration: true, cabId: true } });
+      const capOf = new Map<string, string>();
+      for (const t of trucks) if (t.registration && t.cabId) capOf.set(capKey(t.registration), String(t.cabId).trim());
+      const label = (reg: any) => {
+        const plate = String(reg ?? '').split('/')[0].trim();
+        if (!plate) return reg;
+        if (/^\S+\s*\(.+\)$/.test(plate)) return plate;
+        const cap = capOf.get(capKey(plate));
+        return cap && capKey(cap) !== capKey(plate) ? `${cap} (${plate})` : plate;
+      };
+      for (const row of waiting as any[]) row.truckReg = label(row.truckReg);
+      for (const row of pickups as any[]) row.truckReg = label(row.truckReg);
+    }
+
+
 
     const counts = {
       waiting: waiting.length,
@@ -3610,7 +4369,7 @@ app.post('/api/loading-site/loaded', authenticate, authorize(...LOADING_SITE_ROL
       String(req.user.id),
     );
     const row = inserted[0] || (await loadingPickupsAt(key, null)).find((p: any) => String(p.tripId) === tripId);
-    const moved = await moveLoadedAtSite(trip, site);
+    const moved = await moveLoadedAtSite(trip, site, actor);
     void notify(
       'Operations',
       'Load Picked Up',
@@ -3691,7 +4450,7 @@ app.post('/api/loading-site/pickups', authenticate, authorize(...LOADING_SITE_RO
       );
       row = inserted[0] || (await loadingPickupsAt(key, null)).find((p: any) => String(p.tripId) === tripId);
     }
-    const moved = await moveLoadedAtSite(trip, site);
+    const moved = await moveLoadedAtSite(trip, site, actor);
     void notify(
       'Operations',
       'Load Picked Up',
@@ -3844,8 +4603,11 @@ app.post('/api/tracking', authenticate, authorize('Platform Admin', 'Transport M
   if (already) {
     return res.json({ ...already, duplicate: true, loggedBy: already.loggedBy || null });
   }
+  // WHO CONFIRMED IT (25 Nov 2026): every logged movement carries its author,
+  // so the trip history can say who confirmed the load, and when, instead of
+  // showing a time with no name against it.
   const checkpoint = await prisma.trackingCheckpoint.create({
-    data: { tripId, location, leg }
+    data: { tripId, location, leg, loggedBy: actingUser(req) }
   });
   // FIRST MOVEMENT = DEPARTURE (checkpoint-departure-patch).
   // Security's gate page is the intended departure stamp, but in the field the
@@ -3912,10 +4674,16 @@ app.post('/api/tracking', authenticate, authorize('Platform Admin', 'Transport M
     // partner at all: the trucks moved and the owner never got the track.
     // 'TransportManager' was also missing its space, so the Transport Manager
     // missed every checkpoint too.
+    // ONE CHECKPOINT DOES NOT NEED FIVE DESKS TOLD. Tracking, Loading, Fleet
+    // Operations and the Transport Manager all read the checkpoint ON THE
+    // DISPATCH — the row the route just wrote IS that record, and telling them
+    // again by bell produced ~1,900 unread "New Location has been Logged" rows
+    // for Tracking. Only the partner, who is not in the app all day, gets a
+    // notice; a trip with no partner company moves silently.
     const checkpointTrip = await prisma.trip.findUnique({ where: { id: tripId }, select: { customer: true } }).catch(() => null);
-    const checkpointAudience = ['Fleet Operations', 'Tracking', 'Loading', 'Transport Manager'];
-    if (checkpointTrip?.customer) checkpointAudience.push('Partner:' + checkpointTrip.customer);
-    void notify('Operations', 'New Location has been Logged', `Dispatch ${dispatchRef(tripId)} checkpoint recorded at ${location} (${leg}).`, 'info', checkpointAudience.join(','), { module: 'Tracking', eventKey: 'tracking.checkpoint', refId: tripId, refLabel: dispatchRef(tripId) });
+    if (checkpointTrip?.customer) {
+      void notify('Operations', 'New Location has been Logged', `Dispatch ${dispatchRef(tripId)} checkpoint recorded at ${location} (${leg}).`, 'info', 'Partner:' + checkpointTrip.customer, { module: 'Tracking', eventKey: 'tracking.checkpoint', refId: tripId, refLabel: dispatchRef(tripId) });
+    }
   res.json(checkpoint);
 });
 
@@ -4483,9 +5251,32 @@ app.delete('/api/gate/:id', authenticate, authorize('Platform Admin', 'Transport
  * Fire-and-forget: the stock change is the business write and it has already
  * happened, so a ledger failure is logged rather than thrown back at the user.
  */
+/**
+ * WHICH INDIRECT BUCKET A PART'S MONEY BELONGS TO (18 Nov 2026).
+ *
+ * The wall and the Indirect ledger decided this with a regex over the item's
+ * name at read time, so "Steel Wheel 22.5" read as Spare Parts and a "Heavy
+ * Duty 200Ah" did too: money slid between the six lines and no screen could
+ * correct it. The bucket is now decided once, when the line is saved, and copied
+ * onto every movement; reports prefer what was stored and fall back to the old
+ * guess for rows written before this.
+ */
+function storeCostCategory(name: string, sku = ''): string {
+  const text = name + ' ' + sku;
+  if (/tyre|tire/i.test(text)) return 'Tyres';
+  if (/\brim/i.test(text)) return 'Rim';
+  if (/batter/i.test(text)) return 'Battery';
+  if (/lubr|oil|grease|hydraulic/i.test(text)) return 'Lubricant';
+  return 'Spare Parts';
+}
+
 async function writeMovement(row: any) {
   try {
-    return await prisma.inventoryMovement.create({ data: row });
+    const data = { ...row };
+    if (!data.costCategory) {
+      data.costCategory = storeCostCategory(String(data.itemName ?? ''), String(data.sku ?? ''));
+    }
+    return await prisma.inventoryMovement.create({ data });
   } catch (e: any) {
     console.error('movement write failed:', e?.message);
     return null;
@@ -4502,18 +5293,105 @@ const inventoryStatus = (stock: number, reorderLevel: number) =>
 // and GET strips prices from answers to other roles — a store session can
 // never read a unit cost over the wire, no matter which screen it uses.
 const PROCUREMENT_ROLES = ['Procurement', 'Procurement Officer', 'Procurement Manager', 'Procurement Clerk', 'Head of Procurement', 'Purchasing Officer', 'Buyer'];
-/** Who may write the shelf: the store keeps the count, the buying desk and TM own the money. */
-const INVENTORY_WRITE_ROLES = ['Platform Admin', 'Transport Manager', 'Parts & Store', 'Fleet Field Ops', 'Fleet Field Operations', 'Engineering', ...PROCUREMENT_ROLES];
+/**
+ * Who may write the shelf: the store keeps the count, the buying desk and TM
+ * own the money.
+ *
+ * The STOREHOUSE's own spellings were missing here — Inventory, its head, the
+ * floor attendant, "Inventory Manager" and the legacy "Parts and Store" — so
+ * the desk that keeps the shelf opened its own board (the page guard admits
+ * them) and every save answered 403. Same trap as the fuel desk: the page let
+ * them in, the API did not.
+ */
+const INVENTORY_WRITE_ROLES = ['Platform Admin', 'Transport Manager', 'Parts & Store', 'Parts and Store', 'Inventory', 'Inventory Manager', 'Head of Inventory', 'Store Floor Attendant', 'Fleet Field Ops', 'Fleet Field Operations', 'Engineering', 'Engineering & Maintenance', 'Engineering and Maintenance', ...PROCUREMENT_ROLES];
 const COST_VISIBLE_ROLES = ['Transport Manager', 'Platform Admin', 'Procurement', 'Procurement Officer', 'Procurement Manager', 'Procurement Clerk', 'Head of Procurement', 'Purchasing Officer', 'Buyer'];
 const stripPoCost = (r: any) => { const { unitPrice, receivedUnitCost, ...visible } = r; return visible; };
 const userSeesCost = (req: any) => {
   const held: string[] = Array.isArray((req.user as any).roles) ? (req.user as any).roles : [req.user.role];
   return held.some((r) => COST_VISIBLE_ROLES.includes(r));
 };
+/**
+ * READING money is wider than SETTING it (18 Nov 2026).
+ *
+ * The Executive wall is the Fleet Director's only screen, and its Indirect Cost
+ * block is built from the store's issue ledger. That ledger's `value` column was
+ * stripped from every session outside COST_VISIBLE_ROLES — and the Fleet
+ * Director was not on the list — so the MD read a live Direct Cost of ₦12.3M
+ * beside an Indirect Cost of ₦0 while ₦2.28M of spares, tyres, lubricant and
+ * labour sat in the ledger. The seat that reads the whole operation READS cost;
+ * the write gate (`userSeesCost`) still keeps him out of maintaining a price.
+ */
+const COST_READ_ROLES = [...COST_VISIBLE_ROLES, 'Fleet Director'];
+const userSeesCostRead = (req: any) => {
+  const held: string[] = Array.isArray((req.user as any).roles) ? (req.user as any).roles : [req.user.role];
+  return held.some((r) => COST_READ_ROLES.includes(r));
+};
 const stripCost = <T extends Record<string, any>>(item: T) => {
-  const { unitCost, ...visible } = item;
+  // EVERY price on a shelf line is management's (18 Nov 2026): the blended cost
+  // the trucks are charged, and what the line was last bought for. A store
+  // session gets the shelf, never the money behind it.
+  const { unitCost, currentWac, lastPurchasePrice, ...visible } = item;
   return visible;
 };
+
+/**
+ * THE TWO PRICE COLUMNS ARE WRITTEN HERE, NOWHERE ELSE (18 Nov 2026).
+ *
+ * `currentWac` answers "what is on this shelf worth, and what does a truck pay
+ * for it". `lastPurchasePrice` answers "what did a vendor last charge for it" —
+ * the figure the next PO is budgeted from and the 15% price-rise alert is
+ * measured against. Different questions, different histories.
+ *
+ * Seven routes used to answer both by hand, and they did not agree: a purchase
+ * with no price sent fell back to the blended cost, then wrote that average into
+ * the column that is supposed to hold a vendor's price, so the market figure was
+ * replaced by arithmetic. All seven call this now, and `unitCost` — the column
+ * every board, valuation and ledger row reads — is always `currentWac`.
+ *
+ *  - `purchase`: priced units re-blend the line and become its last purchase;
+ *    unpriced units land at the blend and leave the market price standing.
+ *  - `return`: units come back at the cost they left at. A return is not a
+ *    vendor, so the market price stands.
+ *  - `correction`: a cost typed over the line replaces the blend; history stays.
+ */
+type ShelfCostEvent = 'purchase' | 'return' | 'correction';
+
+function shelfCost(input: {
+  /** Units on the shelf before this event. */
+  onShelf: number;
+  /** The blend the line carried before this event. */
+  wac: number;
+  /** Units arriving; 0 when an existing cost is being corrected. */
+  quantity: number;
+  /** What those units cost, or null when the desk did not say. */
+  unitCost: number | null;
+  event: ShelfCostEvent;
+  /** The line's last purchase, carried through untouched unless this is a purchase. */
+  lastPurchase?: number | null;
+}) {
+  const held = Math.max(0, Number(input.onShelf) || 0);
+  const wac = Number(input.wac) || 0;
+  const qty = Math.max(0, Number(input.quantity) || 0);
+  const asked = Number(input.unitCost ?? 0);
+  const price = Number.isFinite(asked) && asked > 0 ? asked : null;
+
+  let blended: number;
+  if (input.event === 'correction') blended = price ?? wac;
+  else if (price !== null && held + qty > 0) {
+    // Stock with no price is not worth nothing: the first price a line is ever
+    // given applies to the units already there instead of being averaged down
+    // against a zero nobody believes.
+    blended = wac > 0 ? roundMoney((held * wac + qty * price) / (held + qty)) : price;
+  } else blended = wac || price || 0;
+
+  return {
+    unitCost: blended,
+    currentWac: blended,
+    lastPurchasePrice: input.event === 'purchase' && price !== null
+      ? roundMoney(price)
+      : Number(input.lastPurchase ?? 0) || 0,
+  };
+}
 
 /** Who touched it — the name on the token, or the email behind it. */
 const actingUser = (req: any) =>
@@ -4523,12 +5401,8 @@ app.get('/api/inventory', authenticate, async (req, res) => {
   // Shelf numbers are public to signed-in staff; the price is not. For
   // anything that is not TM / Platform Admin / Procurement, the cost fields
   // leave the payload entirely — hidden in the UI is not enough.
-  if (!userSeesCost(req)) {
-    return res.json(items.map((it: any) => {
-      const { unitCost, ...visible } = it;
-      return visible;
-    }));
-  }
+  // One mask for the whole file: stripCost removes every price on the line.
+  if (!userSeesCostRead(req)) return res.json(items.map(stripCost));
   res.json(items);
 });
 // MANUAL INPUT (Nov 2026): the old create spread req.body raw into Prisma — a
@@ -4550,7 +5424,11 @@ app.post('/api/inventory', authenticate, authorize(...INVENTORY_WRITE_ROLES), as
   // The store registers the line without money; Procurement / TM put the
   // price on it afterwards (or import with cost in hand).
   const unitCost = userSeesCost(req) ? Number(body.unitCost ?? 0) : 0;
-  body.unitCost = unitCost;
+  // A brand-new line's price is both its blend and its last purchase — there is
+  // nothing older to average against yet. Both columns, one function.
+  Object.assign(body, shelfCost({ onShelf: 0, wac: 0, quantity: 0, unitCost, event: 'purchase' }));
+  // The bucket travels with the line from here on, so no report has to guess.
+  body.costCategory = storeCostCategory(String(body.name ?? ''), String(body.sku ?? ''));
   if (!Number.isFinite(stock) || stock < 0) return res.status(400).json({ error: 'stock must be a non-negative number' });
   if (!Number.isFinite(reorderLevel) || reorderLevel < 0) return res.status(400).json({ error: 'reorderLevel must be a non-negative number' });
   if (!Number.isFinite(unitCost) || unitCost < 0) return res.status(400).json({ error: 'unitCost must be a non-negative number' });
@@ -4597,6 +5475,21 @@ app.patch('/api/inventory/:id', authenticate, authorize(...INVENTORY_WRITE_ROLES
     });
   }
   const status = stock === 0 ? 'Out of Stock' : stock <= reorderLevel ? 'Low Stock' : 'In Stock';
+  // A corrected cost IS the line's blend; the market price is history a
+  // correction does not rewrite. Derived, never doubled up by hand.
+  Object.assign(body, shelfCost({
+    onShelf: 0,
+    wac: Number((existing as any).currentWac ?? 0) || Number(existing.unitCost ?? 0),
+    quantity: 0,
+    unitCost: body.unitCost !== undefined ? Number(body.unitCost) : null,
+    event: 'correction',
+    lastPurchase: (existing as any).lastPurchasePrice,
+  }));
+  // A renamed line is re-bucketed; a line nobody touched keeps its bucket.
+  body.costCategory = storeCostCategory(
+    String(body.name ?? existing.name ?? ''),
+    String(body.sku ?? existing.sku ?? ''),
+  );
   const updated = await prisma.inventoryItem.update({ where: { id: req.params.id }, data: { ...body, stock, reorderLevel, status } });
   // Editing a stock number is a movement like any other: it goes on the ledger,
   // with who did it, so a shelf that changes with no purchase behind it is
@@ -4617,7 +5510,31 @@ app.patch('/api/inventory/:id', authenticate, authorize(...INVENTORY_WRITE_ROLES
   }
   res.json(userSeesCost(req) ? updated : stripCost(updated));
 });
-app.delete('/api/inventory/:id', authenticate, authorize(...INVENTORY_WRITE_ROLES), async (req, res) => {
+/**
+ * DELETING A LINE IS A WRITE-OFF, NOT A TIDY-UP (18 Nov 2026).
+ *
+ * The row went and whatever stock the company held went with it — value leaving
+ * the store's valuation without one line in the P&L. If the line still holds
+ * units, the loss is booked as an Other expense before it goes.
+ */
+app.delete('/api/inventory/:id', authenticate, authorize(...INVENTORY_WRITE_ROLES), async (req: any, res) => {
+  const item: any = await prisma.inventoryItem.findUnique({ where: { id: req.params.id } });
+  if (!item) return res.status(404).json({ error: 'Not found' });
+  const held = Math.max(0, Number(item.stock ?? 0));
+  const cost = Number(item.currentWac ?? 0) || Number(item.unitCost ?? 0) || 0;
+  if (held > 0 && cost > 0) {
+    await prisma.expense.create({
+      data: {
+        requester: req.user?.name || 'Store',
+        department: 'Store',
+        type: 'Other',
+        category: 'Store Write-off',
+        amount: Math.round(held * cost * 100) / 100,
+        description: item.sku + ' ' + item.name + ' deleted with ' + held + ' unit(s) on the shelf — written off at ₦' + Math.round(cost).toLocaleString() + '.',
+        status: 'Approved',
+      },
+    });
+  }
   await prisma.inventoryItem.delete({ where: { id: req.params.id } });
   res.status(204).end();
 });
@@ -4632,7 +5549,8 @@ app.get('/api/inventory-movements', authenticate, async (req, res) => {
   });
   // Purchase prices / write-off values ride on movement rows — a cost-blind
   // session gets the ledger with the money columns removed.
-  if (!userSeesCost(req)) return res.json(rows.map((m: any) => { const { unitCost, value, ...visible } = m; return visible; }));
+  // The Fleet Director reads this ledger on the wall (COST_READ_ROLES).
+  if (!userSeesCostRead(req)) return res.json(rows.map((m: any) => { const { unitCost, value, ...visible } = m; return visible; }));
   res.json(rows);
 });
 
@@ -4649,8 +5567,9 @@ app.get('/api/inventory-movements', authenticate, async (req, res) => {
 // actually sees a low shelf was 403 when it asked to top it up; the desks that
 // DECIDE (TM, Platform Admin) stay out, on the same "the approver does not
 // raise" rule the part requests follow.
-const RESTOCK_RAISE_ROLES = ['Parts & Store', 'Parts and Store', 'Inventory', ...PROCUREMENT_ROLES];
-const RESTOCK_DECIDE_ROLES = ['Transport Manager', 'Platform Admin'];
+const RESTOCK_RAISE_ROLES = ['Parts & Store', 'Parts and Store', 'Inventory', 'Inventory Manager', 'Head of Inventory', 'Store Floor Attendant', ...PROCUREMENT_ROLES];
+/** The restock decision is the same authorization step, not a second rule. */
+const RESTOCK_DECIDE_ROLES = REQUEST_AUTHORIZE_ROLES;
 
 /** Each row carries the line's live shelf numbers, so the queue reads at a glance. */
 async function restockRows(where?: any) {
@@ -4804,20 +5723,25 @@ app.patch('/api/restock-requests/:id', authenticate, async (req: any, res) => {
     const qty = Math.max(0, Math.trunc(row.quantity));
     const price = Number(row.unitPrice ?? 0) || 0;
     const existingQty = Math.max(0, item.stock);
-    const existingCost = item.unitCost ?? 0;
-    // Same valuation rule as a purchase: the shelf is worth the blend of what
-    // was already there and what this delivery costs.
-    const wac =
-      price > 0 && existingQty + qty > 0
-        ? (existingQty * existingCost + qty * price) / (existingQty + qty)
-        : existingCost || price;
+    const existingCost = Number((item as any).currentWac ?? 0) || Number(item.unitCost ?? 0);
+    // Same valuation rule as a purchase — and the same one function writes both
+    // price columns.
     const stock = existingQty + qty;
     const updatedItem = await prisma.inventoryItem.update({
       where: { id: item.id },
       data: {
         stock,
         status: inventoryStatus(stock, item.reorderLevel),
-        unitCost: price > 0 ? wac : existingCost,
+        // The blend prices the shelf and the trucks; the delivery's own price is
+        // what the market asked for it, kept apart for the next PO's budget.
+        ...shelfCost({
+          onShelf: existingQty,
+          wac: existingCost,
+          quantity: qty,
+          unitCost: price,
+          event: 'purchase',
+          lastPurchase: (item as any).lastPurchasePrice,
+        }),
       },
     });
     await writeMovement({
@@ -4866,25 +5790,40 @@ app.post('/api/inventory/:id/purchase', authenticate, authorize(...INVENTORY_WRI
   // A restock from a cost-blind session books quantity only — the money side
   // (what was paid per unit) belongs to Procurement / TM, who post it on the
   // same line afterwards.
-  const unitPrice = Number(req.body.unitPrice ?? 0) || item.unitCost;
+  /*
+   * NO PRICE SENT IS NOT A PRICE (18 Nov 2026).
+   *
+   * This fell back to the line's blended cost, so an unpriced delivery was
+   * booked as a purchase at the average — and the average was then written into
+   * `lastPurchasePrice`, replacing the market price with an arithmetic one and
+   * leaving the 15% price-rise alert measuring against a number nobody charged.
+   * Silence stays silence: the units land at the blend, the market price stands.
+   */
+  const sentPrice = Number(req.body.unitPrice ?? 0);
+  const unitPrice = Number.isFinite(sentPrice) && sentPrice > 0 ? sentPrice : 0;
   const effectivePrice = userSeesCost(req) ? unitPrice : 0;
   const vendor = String(req.body.vendor || '').trim();
-  // Weighted average cost: the line's unit cost becomes the blend of
-  // everything bought for it, so the valuation moves by what was actually paid
-  // and one expensive delivery cannot spike a truck's maintenance file.
+  // Weighted average cost: the line's cost becomes the blend of everything
+  // bought for it, so one expensive delivery cannot spike a truck's maintenance
+  // file. The two price columns come from shelfCost(), never by hand.
   const existingQty = Math.max(0, item.stock);
-  const existingCost = item.unitCost ?? 0;
-  const wac =
-    effectivePrice > 0 && existingQty + qty > 0
-      ? (existingQty * existingCost + qty * effectivePrice) / (existingQty + qty)
-      : existingCost || effectivePrice;
+  const existingCost = Number((item as any).currentWac ?? 0) || Number(item.unitCost ?? 0);
   const stock = item.stock + qty;
   const updated = await prisma.inventoryItem.update({
     where: { id: item.id },
     data: {
       stock,
       status: inventoryStatus(stock, item.reorderLevel),
-      unitCost: effectivePrice > 0 ? wac : existingCost,
+      // Same two figures as an approved restock: the blend prices the shelf and
+      // the trucks, the delivery's own price is the next PO's budget.
+      ...shelfCost({
+        onShelf: existingQty,
+        wac: existingCost,
+        quantity: qty,
+        unitCost: effectivePrice,
+        event: 'purchase',
+        lastPurchase: (item as any).lastPurchasePrice,
+      }),
       supplier: vendor || item.supplier,
     },
   });
@@ -4903,9 +5842,13 @@ app.post('/api/inventory/:id/purchase', authenticate, authorize(...INVENTORY_WRI
   });
   // A vendor moving their price more than 15% above the line's existing cost is
   // flagged, not silently absorbed into the average.
-  if (existingCost > 0 && effectivePrice > existingCost * 1.15) {
-    const pct = Math.round(((effectivePrice - existingCost) / existingCost) * 100);
-    await notify('Inventory', 'Vendor price increase', `${item.name}: ${vendor || 'the vendor'} moved the unit price from ${Math.round(existingCost).toLocaleString()} to ${Math.round(effectivePrice).toLocaleString()} (+${pct}%).`, 'warning', 'Head of Inventory,Transport Manager', { module: 'Inventory', eventKey: 'inventory.price_increase', refId: item.id, refLabel: item.name, actionRoles: ['Head of Inventory'] });
+  // MEASURED AGAINST THE LAST PURCHASE, NOT THE BLEND (18 Nov 2026): the blend
+  // moves with every delivery, so comparing to it went quiet exactly when the
+  // market was moving. The last price actually paid is the market's baseline.
+  const priceBaseline = Number((item as any).lastPurchasePrice ?? 0) || existingCost;
+  if (priceBaseline > 0 && effectivePrice > priceBaseline * 1.15) {
+    const pct = Math.round(((effectivePrice - priceBaseline) / priceBaseline) * 100);
+    await notify('Inventory', 'Vendor price increase', `${item.name}: ${vendor || 'the vendor'} moved the unit price from ${Math.round(priceBaseline).toLocaleString()} to ${Math.round(effectivePrice).toLocaleString()} (+${pct}%).`, 'warning', 'Head of Inventory,Transport Manager', { module: 'Inventory', eventKey: 'inventory.price_increase', refId: item.id, refLabel: item.name, actionRoles: ['Head of Inventory'] });
   }
   // Auto-reactivation: the shelf now covers a ticket that was paused for
   // procurement — hand it back to the store floor queue. The guard reads the
@@ -4997,28 +5940,133 @@ app.post('/api/inventory/import', authenticate, authorize(...INVENTORY_WRITE_ROL
       reorderLevel,
       // The money side belongs to Procurement / TM. A cost-blind upload (the
       // store's) keeps the price the shelf already had instead of zeroing it.
-      unitCost: userSeesCost(req)
-        ? (Number(row.unitCost ?? 0) || 0)
-        : (existing?.unitCost ?? 0),
+      // An upload states an absolute price, so it corrects the blend; it is not
+      // a delivery and cannot claim to be the last one.
+      ...shelfCost({
+        onShelf: existing?.stock ?? 0,
+        wac: Number((existing as any)?.currentWac ?? 0) || Number(existing?.unitCost ?? 0),
+        quantity: 0,
+        unitCost: userSeesCost(req)
+          ? Number(row.unitCost ?? 0) || 0
+          : Number(existing?.unitCost ?? 0) || 0,
+        event: 'correction',
+        lastPurchase: (existing as any)?.lastPurchasePrice,
+      }),
       location: text(row.location) || existing?.location || 'Main Store',
       supplier: text(row.supplier) || existing?.supplier || '',
       vehicleCompatibility:
         text(row.vehicleCompatibility ?? row.compatibility) || existing?.vehicleCompatibility || '',
       status: inventoryStatus(stock, reorderLevel),
     };
+    // The bucket is decided here so no report has to guess, and a sheet that
+    // moves a price leaves a ledger row: a revaluation is money moving on the
+    // books and the ledger has to be able to explain it. Without this the WAC
+    // audit cannot rebuild the very lines that moved most.
+    const costCategory = storeCostCategory(name, sku);
+    const beforeCost = Number(existing?.unitCost ?? 0) || 0;
+    const afterCost = Number((data as any).unitCost ?? 0) || 0;
     if (existing) {
-      await prisma.inventoryItem.update({ where: { sku }, data });
+      await prisma.inventoryItem.update({ where: { sku }, data: { ...data, costCategory } });
       updated += 1;
+      if (Math.abs(afterCost - beforeCost) > 0.005) {
+        await writeMovement({
+          itemId: (existing as any).id,
+          itemName: name,
+          sku,
+          kind: 'Adjustment',
+          quantity: 0,
+          unitCost: afterCost,
+          value: Math.round(stock * (afterCost - beforeCost) * 100) / 100,
+          note: 'Sheet upload repriced the line',
+          actedBy: (req as any).user?.name || 'Import',
+          costCategory,
+        });
+      }
     } else {
-      await prisma.inventoryItem.create({ data: { sku, ...data } });
+      await prisma.inventoryItem.create({ data: { sku, ...data, costCategory } });
       created += 1;
     }
   }
   res.json({ created, updated, skipped });
 });
 
+/**
+ * THE CAP RIDES WITH THE TICKET.
+ *
+ * The desk names a truck by both numbers — P068 and GGE90YK — so every parts
+ * list is stamped with the pair (`capNumber`, `truckLabel`) instead of leaving
+ * each screen to look it up. The stored truckReg stays exactly as filed, so the
+ * register, the handoff and the truck's cost keep matching. A client that only
+ * prints truckReg can be fixed by printing truckLabel instead, with no second
+ * request.
+ */
+async function withTruckLabels(rows: any[], plateField: string = 'truckReg'): Promise<any[]> {
+  if (!rows.length) return rows;
+  const norm = (v: any) => String(v || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const trucks = await prisma.truck.findMany({ select: { registration: true, cabId: true } });
+  const fleet = trucks
+    .map((t: any) => ({
+      reg: String(t.registration || '').trim(),
+      key: norm(t.registration),
+      cap: String(t.cabId || '').trim(),
+    }))
+    .filter((t) => t.reg && t.key.length >= 5);
+  const capByPlate = new Map(fleet.map((t) => [t.key, t.cap]));
+  return rows.map((r: any) => {
+    const plate = String(r[plateField] || '').trim();
+    // A fuel draw has its plate typed by hand: "P088 - KRD986YM", "p 088".
+    // Exact first, then a truck whose registration is written inside the value.
+    const key = norm(plate);
+    let cap = capByPlate.get(key) || '';
+    let reg = plate;
+    if (!cap) {
+      // A GAS DRAW IS NAMED BY ITS CAP NUMBER (owner word, 17 Nov 2026): the typed
+      // value may be P068, not a plate. Match the register by cap before giving up.
+      const byCap = fleet.find((t) => t.cap && norm(t.cap) === key);
+      if (byCap) {
+        cap = byCap.cap;
+        reg = byCap.reg;
+      }
+    }
+    if (!cap) {
+      const hit = fleet.find((t) => key.includes(t.key));
+      if (hit) {
+        cap = hit.cap;
+        reg = hit.reg;
+      }
+    }
+    return {
+      ...r,
+      capNumber: cap || null,
+      truckLabel: cap ? cap + ' (' + reg + ')' : plate,
+    };
+  });
+}
+
+/**
+ * EVERY ITEM CARRIES ITS CODE (owner word, 25 Nov 2026).
+ *
+ * A part request names the part in words — "Power Steering Pump Howo" — while
+ * the shelf, the picking list and the storeman know the same part as SP0447.
+ * The history had the words but never the code, so two desks could not point at
+ * the same line. The code is stamped on every row here, from the store item the
+ * line was drawn from; a legacy line with no shelf item simply has none.
+ */
+async function withItemCodes(rows: any[]): Promise<any[]> {
+  if (!rows.length) return rows;
+  const ids = [...new Set(rows.map((r: any) => String(r.itemId || '')).filter(Boolean))];
+  if (!ids.length) return rows.map((r: any) => ({ ...r, itemSku: null }));
+  const items = await prisma.inventoryItem.findMany({
+    where: { id: { in: ids } },
+    select: { id: true, sku: true },
+  });
+  const skuById = new Map(items.map((i: any) => [i.id, String(i.sku || '').trim()]));
+  return rows.map((r: any) => ({ ...r, itemSku: skuById.get(String(r.itemId || '')) || null }));
+}
+
 app.get('/api/inventory-requisitions', authenticate, async (_req, res) => {
-  res.json(await prisma.inventoryRequisition.findMany({ orderBy: { createdAt: 'desc' } }));
+  const rows = await prisma.inventoryRequisition.findMany({ orderBy: { createdAt: 'desc' } });
+  res.json(await withItemCodes(await withTruckLabels(rows)));
 });
 app.post('/api/inventory-requisitions', authenticate, authorize('Platform Admin', 'Transport Manager', 'Fleet Operations', 'Fleet Field Ops', 'Fleet Field Operations', 'Engineering', 'Engineering & Maintenance', 'Engineering and Maintenance', 'Parts & Store', 'Parts and Store', 'Inventory', ...PROCUREMENT_ROLES), async (req: any, res) => {
   // REQUISITION-CREATE-WHITELIST: only the ticket's own fields are writable at
@@ -5049,8 +6097,131 @@ app.post('/api/inventory-requisitions', authenticate, authorize('Platform Admin'
       error: 'The Head of Engineering decides requests — he does not raise them. The workshop raises; you approve.',
     });
   }
-  res.json(await prisma.inventoryRequisition.create({ data }));
+  /**
+   * A RAISED REQUEST ARRIVES ON THE HEAD OF ENGINEERING'S DESK.
+   *
+   * The row used to take the column default ('Pending'), which the review
+   * endpoint treats as already decided — so maintenance raised a part, the bell
+   * rang, and the request could never be approved. The chain starts here.
+   */
+  const created = await prisma.inventoryRequisition.create({
+    data: { ...data, status: 'Awaiting HOE Review' },
+  });
+  // A REQUEST THAT IS RAISED MUST BE HEARD. This route used to insert the row
+  // and answer 200: the ticket existed, the store's queue showed it, and no
+  // bell anywhere moved — so the ticket was only found by opening the screen it
+  // happened to be on. Every raise is now filed on the Head of Engineering's
+  // desk, the first seat the chain actually waits on.
+  //
+  // NOT the Transport Manager (owner word, 17 Nov 2026): he is told when
+  // Engineering has cleared the ask, never before — a raise copied to him read
+  // on his bell as a decision that had reached him while it still sat with the
+  // department.
+  await notify(
+    'Engineering',
+    'Parts request raised',
+    `${created.part} ×${created.quantity} for ${created.truckReg} — raised by ${created.mechanic || 'the workshop'}${created.reason ? ': ' + created.reason : ''}.`,
+    'info',
+    'Head of Engineering,Engineering Manager,Platform Admin',
+    {
+      module: 'Engineering',
+      eventKey: 'engineering.parts_raised',
+      refId: created.requestGroup || created.id,
+      refLabel: created.truckReg,
+      actionRoles: ['Head of Engineering', 'Engineering Manager'],
+    },
+  );
+  res.json(created);
 });
+/**
+ * A PARTNER'S OWN DRAW ON THE STORE (owner word, 24 Nov 2026).
+ *
+ * A partner could raise a haulage request and its own diesel; spare parts,
+ * lubricants and tyres had no door for them at all. They do now: the company
+ * picks a shelf line by its code, says how many and for which truck, and the
+ * ticket is born on the Transport Manager's approval desk (Awaiting Admin
+ * Approval). From there it is the SAME chain as every other parts request —
+ * TM authorises, the store picks and hands over, the delivery note prints.
+ *
+ * The group is tagged PR-… so the partner's portal can list exactly their own
+ * asks, and the ticket names the COMPANY as the raiser and the receiver: the
+ * store must know it is handing parts to a partner, not one of our mechanics.
+ */
+const PARTNER_STORE_ROLES = ['Customer Portals (External)', 'Partner Requester'];
+
+app.get('/api/partner/store-requests', authenticate, authorize(...PARTNER_STORE_ROLES), async (req: any, res) => {
+  try {
+    const company = await partnerCompanyForUser(req.user.id, req.user.email, 'Customer Portals (External)');
+    const rows = await prisma.inventoryRequisition.findMany({
+      where: {
+        requestGroup: { startsWith: 'PR-' },
+        ...(company ? { recipient: company } : {}),
+      },
+      orderBy: { date: 'desc' },
+      take: 100,
+    });
+    res.json(rows.map((r: any) => ({ ...stripCost(r) })));
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.post('/api/partner/store-requests', authenticate, authorize(...PARTNER_STORE_ROLES), async (req: any, res) => {
+  const itemId = String(req.body?.itemId || '').trim();
+  const quantity = Math.trunc(Number(req.body?.quantity || 0));
+  const reason = String(req.body?.reason || '').trim();
+  const truckReg = String(req.body?.truckReg || '').trim();
+  const targetType = ['Truck Head', 'Truck Tail', 'Workshop'].includes(String(req.body?.targetType || ''))
+    ? String(req.body.targetType)
+    : 'Truck Head';
+  if (!itemId) return res.status(400).json({ error: 'Pick the part from the store list.' });
+  if (!Number.isFinite(quantity) || quantity <= 0) return res.status(400).json({ error: 'How many units do you need?' });
+  if (targetType !== 'Workshop' && !truckReg) return res.status(400).json({ error: 'Which truck is this for?' });
+  const item = await prisma.inventoryItem.findUnique({ where: { id: itemId } });
+  if (!item) return res.status(404).json({ error: 'That shelf line no longer exists — pick it again.' });
+  const company =
+    (await partnerCompanyForUser(req.user.id, req.user.email, 'Customer Portals (External)')) || 'Partner';
+  const group = 'PR-' + Math.random().toString(36).slice(2, 8).toUpperCase();
+  try {
+    const created = await prisma.inventoryRequisition.create({
+      data: {
+        workOrder: '',
+        truckReg: targetType === 'Workshop' ? 'WORKSHOP' : truckReg,
+        mechanic: company,
+        part: item.name,
+        itemId: item.id,
+        quantity,
+        reason: reason || `Partner store request — ${item.sku}`,
+        // Priced at the shelf's own weighted average, server-side: the partner
+        // never quotes a price and the store never sees one.
+        unitCost: Number((item as any).currentWac ?? item.unitCost ?? 0),
+        status: 'Awaiting Admin Approval',
+        requestGroup: group,
+        description: reason || `Partner request for ${item.name}`,
+        targetType,
+        recipient: company,
+      },
+    });
+    await notify(
+      'Engineering',
+      'Partner store request — approval needed',
+      `${company} asked for ${item.name} (${item.sku}) ×${quantity}${truckReg ? ' for ' + truckReg : ''} — ${group}.`,
+      'warning',
+      'Transport Manager,Platform Admin',
+      {
+        module: 'Engineering',
+        eventKey: 'engineering.partner_parts_request',
+        refId: group,
+        refLabel: truckReg || company,
+        actionRoles: ['Transport Manager'],
+      },
+    );
+    res.status(201).json(stripCost(created as any));
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 app.patch('/api/inventory-requisitions/:id', authenticate, authorize('Platform Admin', 'Transport Manager', 'Fleet Operations', 'Fleet Field Ops', 'Fleet Field Operations', 'Engineering', 'Engineering & Maintenance', 'Engineering and Maintenance', 'Head of Engineering', 'Engineering Manager', 'Parts & Store', 'Parts and Store', 'Inventory', ...PROCUREMENT_ROLES), async (req, res) => {
   // REQUISITION-EDIT-WHITELIST: the screens edit the ticket's own words — the
   // decision (status / decisionNote) or the request's own lines. Identity and
@@ -5071,7 +6242,78 @@ app.patch('/api/inventory-requisitions/:id', authenticate, authorize('Platform A
       return res.status(400).json({ error: 'This ticket has already moved down the line.' });
     }
   }
-  res.json(await prisma.inventoryRequisition.update({ where: { id: req.params.id }, data }));
+  // The same authorization gate on the plain PATCH: a status write straight to
+  // the pickup/procurement queue IS the TM's approval, whatever the route.
+  if (['Awaiting Pickup', 'Awaiting Procurement'].includes(String(data.status))) {
+    const currentRow = await prisma.inventoryRequisition.findUnique({
+      where: { id: req.params.id },
+      select: { status: true },
+    });
+    const alreadyAuthorized = ['Awaiting Pickup', 'Awaiting Procurement', 'Released', 'Received'].includes(
+      String(currentRow?.status ?? ''),
+    );
+    if (!alreadyAuthorized && !canAuthorizeRequest(req)) {
+      return res.status(403).json({
+        error: 'Only the Transport Manager authorizes a parts request — maintenance raises it and tracks it.',
+      });
+    }
+  }
+  /**
+   * THE ASK IS THE RAISER'S OWN.
+   *
+   * Before the chain decides it, only the maintainer who wrote the request may
+   * rewrite its part, count or description — the workshop's typo is the
+   * workshop's to fix. The desks that decide (HOE, TM, admin) keep their
+   * correction, and once a line is past review nobody edits it at all.
+   */
+  const beforeEdit = await prisma.inventoryRequisition.findUnique({ where: { id: req.params.id } });
+  if (beforeEdit && ['Pending', 'Awaiting HOE Review'].includes(String(beforeEdit.status))) {
+    const by = actingUser(req);
+    const managerSeat = canAuthorizeRequest(req) || isEngineeringReviewer(req.user);
+    if (!managerSeat && beforeEdit.mechanic && String(beforeEdit.mechanic).trim() !== by) {
+      return res.status(403).json({
+        error: `That request was raised by ${beforeEdit.mechanic} — only they can change it.`,
+      });
+    }
+  }
+  const prior = data.status
+    ? await prisma.inventoryRequisition.findUnique({ where: { id: req.params.id }, select: { status: true } })
+    : null;
+  // A status write that carries a line past review IS the Transport Manager's
+  // authorization, so it carries his stamp too — whichever door the desk used.
+  if (
+    canAuthorizeRequest(req) &&
+    ['Awaiting Pickup', 'Awaiting Procurement', 'Released'].includes(String(data.status)) &&
+    ['Pending', 'Awaiting Admin Approval'].includes(String(prior?.status ?? ''))
+  ) {
+    data.tmApprovedBy = actingUser(req);
+    data.tmApprovedAt = new Date();
+  }
+  const updated = await prisma.inventoryRequisition.update({ where: { id: req.params.id }, data });
+  // A REQUEST THAT REACHES THE TM MUST TELL HIM. Moving a line into his
+  // approval queue was a silent UPDATE, so the ticket sat in his list while his
+  // bell stayed empty and the store assumed he had been told. The hand-off into
+  // his queue is now a notification addressed to him with actionRoles set.
+  if (
+    String(updated.status) === 'Awaiting Admin Approval' &&
+    String(prior?.status ?? '') !== 'Awaiting Admin Approval'
+  ) {
+    await notify(
+      'Engineering',
+      'Parts request waiting for your approval',
+      `${updated.part} ×${updated.quantity} for ${updated.truckReg}${updated.reason ? ' — ' + updated.reason : ''} reached the Transport Manager's queue.`,
+      'warning',
+      'Transport Manager,Platform Admin',
+      {
+        module: 'Engineering',
+        eventKey: 'engineering.parts_tm_approval',
+        refId: updated.requestGroup || updated.id,
+        refLabel: updated.truckReg,
+        actionRoles: ['Transport Manager'],
+      },
+    );
+  }
+  res.json(updated);
 });
 
 /**
@@ -5087,12 +6329,39 @@ app.post('/api/inventory-requisitions/group', authenticate, authorize('Engineeri
   const truckReg = String(req.body?.truckReg || '').trim();
   const description = String(req.body?.description || '').trim();
   const requestedBy = String(req.body?.requestedBy || req.user?.name || '').trim();
+  const recipient = String(req.body?.recipient || '').trim();
   const workOrder = String(req.body?.workOrder || '').trim();
   const lines = Array.isArray(req.body?.lines) ? req.body.lines : [];
-  if (!['Truck Head', 'Truck Tail', 'Workshop'].includes(targetType)) return res.status(400).json({ error: 'targetType must be Truck Head, Truck Tail or Workshop.' });
-  if (targetType !== 'Workshop' && !truckReg) return res.status(400).json({ error: 'Choose the truck this request is for.' });
+  // RENOVATING joins the three under one rule (owner, 30 Nov 2026): like the
+  // workshop, it is not tied to a truck — the parts go to the renovation work.
+  const UNTRUCKED_TARGETS = ['Workshop', 'Renovating'];
+  const isUntrucked = UNTRUCKED_TARGETS.includes(targetType);
+  if (!['Truck Head', 'Truck Tail', ...UNTRUCKED_TARGETS].includes(targetType)) return res.status(400).json({ error: 'targetType must be Truck Head, Truck Tail, Workshop or Renovating.' });
+  if (!isUntrucked && !truckReg) return res.status(400).json({ error: 'Choose the truck this request is for.' });
   if (!description) return res.status(400).json({ error: 'Describe what the parts are needed for.' });
   if (!lines.length) return res.status(400).json({ error: 'Add at least one part line.' });
+  // REPAIR GOES TO THE HEAD OF ENGINEERING; OILS GO TO THE TM (owner word,
+  // 14 Nov 2026). Only a truck-repair request needs the workshop's verdict — a
+  // request for diesel, gas or oils is stock the store keeps and the TM pays
+  // for, so it starts on his queue. The routing reads the shelf line behind
+  // every row: a line with no shelf item is repair work, never an oil.
+  const lineItemIds = lines
+    .map((l: any) => String(l?.itemId || '').trim())
+    .filter(Boolean);
+  const shelfRows = lineItemIds.length
+    ? await prisma.inventoryItem.findMany({ where: { id: { in: lineItemIds } } })
+    : [];
+  const isOilLine = (line: any) => {
+    const item = shelfRows.find((i: any) => i.id === String(line?.itemId || ''));
+    if (!item) return false;
+    return /lubricant|oil|grease/i.test(String(item.category) + ' ' + String(item.name));
+  };
+  const oilOnly = lines.every(isOilLine);
+  // ENGINEERING FIRST, ALWAYS (owner word, 17 Nov 2026). A store request that
+  // happened to be all oils went straight to the Transport Manager, skipping the
+  // Head of Engineering. Every request the store raises now passes Engineering's
+  // review before the TM sees it; `oilOnly` only words the alert.
+  const initialStatus = 'Awaiting HOE Review';
   const group = 'EG-' + Math.random().toString(36).slice(2, 8).toUpperCase();
   try {
     const created = [];
@@ -5103,28 +6372,136 @@ app.post('/api/inventory-requisitions/group', authenticate, authorize('Engineeri
       created.push(await prisma.inventoryRequisition.create({
         data: {
           workOrder,
-          truckReg: targetType === 'Workshop' ? 'WORKSHOP' : truckReg,
+          truckReg: targetType === 'Workshop' ? 'WORKSHOP' : targetType === 'Renovating' ? 'RENOVATION' : truckReg,
           mechanic: requestedBy,
           part,
           itemId: String(line?.itemId || '') || null,
           quantity,
           reason: String(line?.reason || '').trim(),
           unitCost: Number(line?.unitCost) || 0,
-          status: 'Awaiting HOE Review',
+          // STORE-RAISES (owner word, 14 Nov 2026): the store logs what the
+          // workshop asked for. Repair parts wait on the Head of Engineering's
+          // approval first; oils and fuel are the TM's alone.
+          status: initialStatus,
           requestGroup: group,
           description,
           targetType,
+          recipient: recipient || null,
         },
       }));
     }
     if (!created.length) return res.status(400).json({ error: 'No valid part line was supplied.' });
     // The decision now belongs to the Engineering Manager's account, so his
     // roles carry the actionable badge — not the workshop that raised it.
-    await notify('Engineering', 'Parts request needs HOE review', `${group} • ${created.length} line(s) for ${targetType === 'Workshop' ? 'the workshop' : truckReg}: ${description} — raised by ${requestedBy}.`, 'warning', 'Head of Engineering,Engineering Manager,Transport Manager,Platform Admin', { module: 'Engineering', eventKey: 'engineering.parts_submitted', refId: group, refLabel: truckReg || 'Workshop', actionRoles: ['Head of Engineering', 'Engineering Manager'] });
+    await notify(
+      'Engineering',
+      oilOnly ? 'Oil request raised — HOE approval needed' : 'Parts request raised — HOE approval needed',
+      `${group} • ${created.length} line(s) for ${targetType === 'Workshop' ? 'the workshop' : targetType === 'Renovating' ? 'the renovation' : truckReg}: ${description} — logged by ${requestedBy}.`,
+      'warning',
+      // Not the Transport Manager: he is told when Engineering has cleared the
+      // ask, never before (owner word, 17 Nov 2026). The store that raised it
+      // keeps its own copy.
+      'Head of Engineering,Engineering Manager,Platform Admin,Parts & Store',
+      {
+        module: 'Engineering',
+        eventKey: 'engineering.parts_submitted',
+        refId: group,
+        refLabel: truckReg || (targetType === 'Renovating' ? 'Renovation' : 'Workshop'),
+        actionRoles: ['Head of Engineering', 'Engineering Manager'],
+      },
+    );
     res.status(201).json({ group, lines: created });
   } catch (e: any) {
     res.status(500).json({ error: e.message });
   }
+});
+
+/**
+ * CORRECTING THE ASK — the manager puts a part back on a ticket.
+ *
+ * Same group, same ticket number, same place in the chain: the new line joins
+ * the stage the rest of the group already sits at, so an addition never resets
+ * the approvals the request has already collected.
+ */
+/**
+ * THE STORE CORRECTS ITS OWN PAPER — AND ONLY BEFORE THE VERDICT.
+ *
+ * The store types a request in from the workshop's handwritten list, so it is
+ * the seat that owns a wrong part, count or description UNTIL the Head of
+ * Engineering rules on the ask. Admitted to the line routes, a store-only seat
+ * is held to that window: once the request has left Awaiting HOE Review, the
+ * paper is the approver's and the store may no longer rewrite it.
+ */
+function storeEditWindowOnly(user: any): boolean {
+  const held = heldRoles({ user });
+  const engineering = held.some((r) =>
+    ['Head of Engineering', 'Engineering Manager', 'Engineering', 'Engineering & Maintenance', 'Engineering and Maintenance', 'Platform Admin', 'Transport Manager'].includes(r),
+  );
+  const store = held.some((r) =>
+    ['Parts & Store', 'Parts and Store', 'Inventory', 'Inventory Manager', 'Head of Inventory', 'Store Floor Attendant'].includes(r),
+  );
+  return store && !engineering;
+}
+
+app.post('/api/inventory-requisitions/group/:group/lines', authenticate, authorize('Platform Admin', 'Transport Manager', 'Head of Engineering', 'Engineering Manager', 'Engineering', 'Engineering & Maintenance', 'Engineering and Maintenance', 'Parts & Store', 'Parts and Store', 'Inventory'), async (req: any, res) => {
+  const group = String(req.params.group || '').trim();
+  const anchorRow = await prisma.inventoryRequisition.findFirst({ where: { requestGroup: group } });
+  if (!anchorRow) return res.status(404).json({ error: 'That request no longer exists.' });
+  const OPEN = ['Pending', 'Awaiting HOE Review', 'Awaiting Admin Approval'];
+  if (!OPEN.includes(anchorRow.status)) {
+    return res.status(409).json({ error: `${group} is already ${anchorRow.status.toLowerCase()} — parts cannot be added now.` });
+  }
+  if (storeEditWindowOnly(req.user) && !['Pending', 'Awaiting HOE Review'].includes(anchorRow.status)) {
+    return res.status(403).json({ error: 'The Head of Engineering has already approved this request — the store can no longer change its parts.' });
+  }
+  const part = String(req.body?.part || '').trim();
+  const quantity = Math.trunc(Number(req.body?.quantity));
+  if (!part) return res.status(400).json({ error: 'Name the part being added.' });
+  if (!Number.isFinite(quantity) || quantity <= 0) return res.status(400).json({ error: 'Quantity must be at least 1.' });
+  const created = await prisma.inventoryRequisition.create({
+    data: {
+      workOrder: anchorRow.workOrder,
+      truckReg: anchorRow.truckReg,
+      mechanic: String(req.user?.name || anchorRow.mechanic || ''),
+      part,
+      itemId: String(req.body?.itemId || '') || null,
+      quantity,
+      reason: anchorRow.reason || anchorRow.description || '',
+      unitCost: Number(req.body?.unitCost) || 0,
+      status: anchorRow.status,
+      requestGroup: group,
+      description: anchorRow.description,
+      targetType: anchorRow.targetType,
+    },
+  });
+  res.status(201).json(created);
+});
+
+/**
+ * TAKING A PART OFF THE ASK — one line, not the whole ticket.
+ *
+ * Refused once the store already worked the line (released or awaiting pickup)
+ * and refused when it is the last part left: an empty request is not a request,
+ * and the whole-ticket withdrawal is the route that also hands the truck back.
+ */
+app.delete('/api/inventory-requisitions/:id', authenticate, authorize('Platform Admin', 'Transport Manager', 'Head of Engineering', 'Engineering Manager', 'Engineering', 'Engineering & Maintenance', 'Engineering and Maintenance', 'Parts & Store', 'Parts and Store', 'Inventory'), async (req: any, res) => {
+  const id = String(req.params.id);
+  const row = await prisma.inventoryRequisition.findUnique({ where: { id } });
+  if (!row) return res.status(404).json({ error: 'That part is no longer on the request.' });
+  if (['Released', 'Awaiting Pickup', 'Awaiting Procurement'].includes(row.status)) {
+    return res.status(409).json({ error: 'The store has already worked this part — it cannot be taken off now.' });
+  }
+  if (storeEditWindowOnly(req.user) && !['Pending', 'Awaiting HOE Review'].includes(row.status)) {
+    return res.status(403).json({ error: 'The Head of Engineering has already approved this request — the store can no longer take parts off it.' });
+  }
+  if (row.requestGroup) {
+    const left = await prisma.inventoryRequisition.count({ where: { requestGroup: row.requestGroup } });
+    if (left <= 1) {
+      return res.status(409).json({ error: 'A request needs at least one part — delete the whole request instead.' });
+    }
+  }
+  await prisma.inventoryRequisition.delete({ where: { id } });
+  res.json({ ok: true });
 });
 
 /**
@@ -5135,60 +6512,357 @@ app.post('/api/inventory-requisitions/group', authenticate, authorize('Engineeri
  */
 // HOE-APPROVE-ONLY: the review verdict belongs to the Engineering Manager's
 // account — the workshop role raises requests but does not decide them.
+/**
+ * THE VERDICT — validate or decline what the workshop raised.
+ *
+ * THE HEAD OF ENGINEERING DECIDES ENGINEERING (owner word, 17 Nov 2026: "Head
+ * of engineering should approve first"). The Transport Manager was admitted
+ * here beside the department's own seats, so the same person could validate an
+ * oil or diesel ask as Engineering AND authorise it as Transport Manager — the
+ * two-step chain became one hand. He authorises what Engineering has already
+ * cleared; the review belongs to the department.
+ */
+const HOE_DECIDER_ROLES = ['Head of Engineering', 'Engineering Manager', 'Platform Admin'];
 function isEngineeringReviewer(user: any): boolean {
-  const roles: string[] = Array.isArray(user?.roles) ? user.roles : [user?.role, ...String(user?.roles || '').split(',')].filter(Boolean).map((r: string) => String(r).trim());
-  return roles.some((r) => ['Head of Engineering', 'Engineering Manager', 'Platform Admin', 'Transport Manager'].includes(r));
+  // heldRoles, like every other seat test: a token whose `roles` is a string or
+  // empty still resolves to the seat it carries.
+  return heldRoles({ user }).some((r) => HOE_DECIDER_ROLES.includes(r));
 }
-// The review routes admit the department roles through the shared `authorize`
-// wrapper and then decide, inside, whether THIS account may actually rule:
-// the workshop (Engineering) may pass the door but never the verdict — that is
-// the Engineering Manager's alone (plus the TM/admin supervisors).
-const HOE_REVIEW_ROLES = [
+/**
+ * THE DEPARTMENT'S DOOR — who may work its handover and review routes.
+ *
+ * The workshop files and RECEIVES (its own word that a part reached the truck),
+ * the managers validate, the platform owner supervises, and the Transport
+ * Manager may counter-sign a delivery he reads as oversight. Admission here is
+ * not a verdict: the review routes then require HOE_DECIDER_ROLES.
+ */
+// The workshop's door. The Transport Manager is NOT here: receiving a part is
+// the workshop's signature, not the authorising desk's second nod (owner word,
+// 20 Nov 2026 — his queue reads the handover and offers only Make Available).
+const ENGINEERING_DOOR_ROLES = [
   'Engineering',
   'Engineering & Maintenance',
   'Engineering and Maintenance',
   'Head of Engineering',
   'Engineering Manager',
   'Platform Admin',
-  'Transport Manager',
 ];
-app.post('/api/inventory-requisitions/group/:group/review', authenticate, authorize(...HOE_REVIEW_ROLES), async (req: any, res) => {
+// HOE-DECIDES-ONCE — see the review routes below.
+async function settleHoeNotices(refId: string) {
+  try {
+    // ONLY THE REVIEW ASKS. This used to settle every actionable row on the
+    // refId, so a later notice about the same request (the TM approval, a
+    // decline, a re-raise) lost its action flag because of an older decision.
+    await prisma.notification.updateMany({
+      where: {
+        refId,
+        actionRequired: true,
+        actionRoles: { hasSome: ['Head of Engineering', 'Engineering Manager'] },
+        eventKey: { in: ['engineering.parts_raised', 'engineering.parts_submitted', 'fuel.hoe_review_needed'] },
+      },
+      data: { actionRequired: false },
+    });
+  } catch (e: any) {
+    console.error('[hoe] could not settle notices for ' + refId + ':', e?.message || e);
+  }
+}
+const hoeWhen = (d: any) => {
+  const t = d ? new Date(d) : null;
+  return t && !Number.isNaN(t.getTime()) ? ' on ' + t.toLocaleString('en-GB', { timeZone: 'Africa/Lagos', day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
+};
+app.post('/api/inventory-requisitions/group/:group/review', authenticate, authorize(...HOE_DECIDER_ROLES), async (req: any, res) => {
   const group = String(req.params.group);
   const approve = req.body?.approve !== false;
   const note = String(req.body?.note || '').trim();
   const mods = Array.isArray(req.body?.lines) ? req.body.lines : [];
-  if (!isEngineeringReviewer(req.user)) return res.status(403).json({ error: 'Only the Engineering Manager may review requests here.' });
   try {
     const rows = await prisma.inventoryRequisition.findMany({ where: { requestGroup: group } });
     if (!rows.length) return res.status(404).json({ error: 'Request group not found.' });
     if (rows.some((r) => r.status !== 'Awaiting HOE Review')) {
-      return res.status(400).json({ error: 'This request has already been reviewed.' });
+      const done = rows.find((r) => r.reviewedBy) || rows[0];
+      return res.status(409).json({
+        error: done.reviewedBy
+          ? 'Already ' + (done.status === 'Rejected' ? 'declined' : 'approved') + ' by ' + done.reviewedBy + hoeWhen(done.reviewedAt) + ' — nothing more to do here.'
+          : 'This request has already been reviewed.',
+        reviewedBy: done.reviewedBy || null,
+      });
     }
     if (!approve && !note) return res.status(400).json({ error: 'A reason is required to decline the request.' });
     const by = actingUser(req);
     const now = new Date();
-    for (const row of rows) {
-      const mod = mods.find((m: any) => String(m?.id) === row.id);
-      const data: any = {
-        status: approve ? 'Awaiting Admin Approval' : 'Rejected',
-        reviewedBy: by,
-        reviewedAt: now,
-        decisionNote: note || null,
-      };
-      if (approve && mod) {
+    const claim = await prisma.inventoryRequisition.updateMany({
+      where: { requestGroup: group, status: 'Awaiting HOE Review' },
+      data: { status: approve ? 'Awaiting Admin Approval' : 'Rejected', reviewedBy: by, reviewedAt: now, decisionNote: note || null },
+    });
+    if (claim.count === 0) {
+      const done = await prisma.inventoryRequisition.findFirst({ where: { requestGroup: group } });
+      return res.status(409).json({
+        error: 'Already ' + (done?.status === 'Rejected' ? 'declined' : 'approved') + ' by ' + (done?.reviewedBy || 'another Head of Engineering') + hoeWhen(done?.reviewedAt) + ' — nothing more to do here.',
+        reviewedBy: done?.reviewedBy || null,
+      });
+    }
+    if (approve) {
+      for (const row of rows) {
+        const mod = mods.find((m: any) => String(m?.id) === row.id);
+        if (!mod) continue;
+        const data: any = {};
         if (String(mod.part || '').trim()) data.part = String(mod.part).trim();
         const q = Math.trunc(Number(mod.quantity));
         if (Number.isFinite(q) && q > 0) data.quantity = q;
+        if (Object.keys(data).length) await prisma.inventoryRequisition.update({ where: { id: row.id }, data });
       }
-      await prisma.inventoryRequisition.update({ where: { id: row.id }, data });
     }
+    await settleHoeNotices(group);
     const head = rows[0];
-    await notify('Engineering', approve ? 'Parts request validated — TM approval needed' : 'Parts request declined by HOE', `${group} for ${head.truckReg}: ${head.description || head.reason} — ${approve ? 'validated by ' + by + ', awaiting the Transfer Manager.' : 'declined: ' + note}`, approve ? 'info' : 'warning', 'Transport Manager,Engineering,Platform Admin,Parts & Store', { module: 'Engineering', eventKey: approve ? 'engineering.hoe_approved' : 'engineering.hoe_declined', refId: group, refLabel: head.truckReg, actionRoles: approve ? ['Transport Manager'] : ['Engineering', 'Head of Engineering', 'Engineering Manager'] });
+    await notify('Engineering', approve ? 'Parts request validated — TM approval needed' : 'Parts request declined by HOE', `${group} for ${head.truckReg}: ${head.description || head.reason} — ${approve ? 'validated by ' + by + ', awaiting the Transport Manager.' : 'declined: ' + note}`, approve ? 'info' : 'warning', 'Transport Manager,Engineering,Platform Admin,Parts & Store', { module: 'Engineering', eventKey: approve ? 'engineering.hoe_approved' : 'engineering.hoe_declined', refId: group, refLabel: head.truckReg, actionRoles: approve ? ['Transport Manager'] : [] });
     res.json({ ok: true, group, approved: approve, count: rows.length });
   } catch (e: any) {
     res.status(500).json({ error: e.message });
   }
 });
+
+/**
+ * WITHDRAWN IN ERROR — the request goes, and the truck comes back.
+ *
+ * A maintainer who raised the wrong part (or the wrong truck) had no way out:
+ * the ticket sat on the Transport Manager's queue asking him to authorize stock
+ * for a job that was never real. Withdrawing now cancels the group before the
+ * chain decides it, takes it off the TM's queue, hands the truck back to the
+ * road when nothing else holds it, and tells the TM what happened and why.
+ *
+ * The truck is only released when nothing else keeps it in the yard: another
+ * outstanding part, or a repair job the workshop has not closed. Deleting a
+ * parts request must never put an unrepaired truck back on the road.
+ */
+app.post(
+  '/api/inventory-requisitions/group/:group/withdraw',
+  authenticate,
+  authorize(
+    // STORE-DELETE: the store can withdraw what it raised in error.
+    'Parts & Store',
+    'Parts and Store',
+    'Inventory',
+    'Inventory Manager',
+    'Head of Inventory',
+    'Store Floor Attendant',
+    'Engineering',
+    'Engineering & Maintenance',
+    'Engineering and Maintenance',
+    'Head of Engineering',
+    'Engineering Manager',
+    'Platform Admin',
+    'Transport Manager',
+  ),
+  async (req: any, res) => {
+    const group = String(req.params.group);
+    try {
+      const rows = await prisma.inventoryRequisition.findMany({ where: { requestGroup: group } });
+      if (!rows.length) return res.status(404).json({ error: 'Request group not found.' });
+      const by = actingUser(req);
+      const storeSeat = ['Parts & Store', 'Parts and Store', 'Inventory', 'Inventory Manager', 'Head of Inventory', 'Store Floor Attendant'].some((r) => (req.user?.roles || [req.user?.role]).includes(r));
+      const managerSeat = canAuthorizeRequest(req) || isEngineeringReviewer(req.user) || storeSeat;
+      const raisedByMe = rows.every((r) => !r.mechanic || String(r.mechanic).trim() === by);
+      if (!managerSeat && !raisedByMe) {
+        return res.status(403).json({ error: 'Only the maintainer who raised a request can withdraw it.' });
+      }
+      const decided = rows.find((r) => !['Pending', 'Awaiting HOE Review', 'Awaiting Admin Approval'].includes(String(r.status)));
+      if (decided) {
+        return res.status(400).json({
+          error: `${decided.part} has already moved past review — ask the store to cancel it instead.`,
+        });
+      }
+      await prisma.inventoryRequisition.updateMany({
+        where: { id: { in: rows.map((r) => r.id) } },
+        data: {
+          status: 'Cancelled',
+          decisionNote: `Withdrawn by ${by} — raised in error.`,
+          reviewedBy: by,
+          reviewedAt: new Date(),
+        },
+      });
+
+      const truckReg = String(rows[0].truckReg || '').trim();
+      const parts = rows.map((r) => r.part).join(', ');
+      let released = false;
+      let releaseBlocked = '';
+      if (truckReg) {
+        const stillOutstanding = await prisma.inventoryRequisition.count({
+          where: {
+            truckReg,
+            status: {
+              in: [
+                'Pending',
+                'Awaiting HOE Review',
+                'Awaiting Admin Approval',
+                'Awaiting Pickup',
+                'Awaiting Procurement',
+                'Released',
+              ],
+            },
+          },
+        });
+        const openJob = await prisma.workOrder.findFirst({
+          where: { truckReg, status: { notIn: ['Completed', 'Cancelled'] } },
+        });
+        if (openJob) releaseBlocked = `a repair job is still open on ${truckReg}`;
+        else if (stillOutstanding > 0) releaseBlocked = `${stillOutstanding} other part(s) still outstanding`;
+        if (stillOutstanding === 0 && !openJob) {
+          const heads = await prisma.truck.findMany({
+            where: { registration: { equals: truckReg, mode: 'insensitive' }, status: 'Maintenance' },
+          });
+          const tails = await prisma.tail.findMany({
+            where: { number: { equals: truckReg, mode: 'insensitive' }, status: 'Maintenance' },
+          });
+          if (heads.length) {
+            await prisma.truck.updateMany({
+              where: { id: { in: heads.map((t) => t.id) } },
+              data: { status: 'Available' },
+            });
+          }
+          if (tails.length) {
+            await prisma.tail.updateMany({
+              where: { id: { in: tails.map((t) => t.id) } },
+              data: { status: 'Available' },
+            });
+          }
+          released = heads.length + tails.length > 0;
+        }
+      }
+
+      await notify(
+        'Engineering',
+        'Parts request withdrawn',
+        `${group} for ${truckReg || 'the workshop'}: ${parts} withdrawn by ${by} — raised in error.` +
+          (released
+            ? ` ${truckReg} is back to Available.`
+            : releaseBlocked
+              ? ` ${truckReg} stays under maintenance — ${releaseBlocked}.`
+              : ''),
+        'warning',
+        'Transport Manager,Engineering,Platform Admin,Parts & Store',
+        {
+          module: 'Engineering',
+          eventKey: 'engineering.parts_withdrawn',
+          refId: group,
+          refLabel: truckReg,
+          actionRoles: ['Transport Manager'],
+        },
+      );
+
+      res.json({ ok: true, group, cancelled: rows.length, released, truckReg, releaseBlocked });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  },
+);
+
+/**
+ * THE SHELF IS EMPTY — THE STORE ASKS PROCUREMENT TO BUY.
+ *
+ * A ticket the Transport Manager approved against a part the store does not
+ * hold used to dead-end: the card read "Approved — Stock Out" and the issue
+ * button was disabled, so nobody was ever asked to buy the part and the truck
+ * waited on a queue that never moved. This is that one button: every line in
+ * the request still waiting on stock is marked Awaiting Procurement and lands
+ * in the buying desk's inbox, with the store named as the desk that asked.
+ *
+ * Idempotent on purpose: pressing it twice does not double the order — an
+ * existing open buy for the same line is reused, not repeated.
+ */
+app.post(
+  '/api/inventory-requisitions/group/:group/procurement',
+  authenticate,
+  authorize(
+    'Platform Admin',
+    'Parts & Store',
+    'Parts and Store',
+    'Inventory',
+    'Head of Inventory',
+    'Procurement',
+    'Transport Manager',
+  ),
+  async (req: any, res) => {
+    const group = String(req.params.group);
+    try {
+      let rows = await prisma.inventoryRequisition.findMany({ where: { requestGroup: group } });
+      if (!rows.length) rows = await prisma.inventoryRequisition.findMany({ where: { id: group } });
+      if (!rows.length) return res.status(404).json({ error: 'Request not found.' });
+
+      const by = actingUser(req);
+      const openBuyStatuses = ['Requested', 'Approved', 'Ordered', 'Awaiting Delivery', 'In Transit'];
+      let created = 0;
+      let reused = 0;
+      let skipped = 0;
+
+      for (const row of rows) {
+        if (!['Awaiting Procurement', 'Awaiting Pickup', 'Awaiting Admin Approval'].includes(String(row.status))) {
+          skipped += 1;
+          continue;
+        }
+        const linkedId = row.workOrder || row.id;
+        const existing = await prisma.procurementRequest.findFirst({
+          where: { linkedId, partName: row.part, status: { in: openBuyStatuses } },
+        });
+        if (existing) {
+          reused += 1;
+        } else {
+          const item = row.itemId
+            ? await prisma.inventoryItem.findUnique({ where: { id: row.itemId } })
+            : null;
+          await prisma.procurementRequest.create({
+            data: {
+              partName: row.part,
+              quantity: row.quantity,
+              linkedId,
+              truckReg: row.truckReg,
+              // The store asked for this one; the buying inbox tabs by desk.
+              source: 'Store',
+              requestedBy: row.mechanic || by,
+              note: `Raised by the store: ${row.part} is not on the shelf for ${row.truckReg}.`,
+              itemId: item?.id ?? null,
+              sku: item?.sku ?? null,
+              category: item?.category ?? null,
+              status: 'Requested',
+            },
+          });
+          created += 1;
+        }
+        if (String(row.status) !== 'Awaiting Procurement') {
+          await prisma.inventoryRequisition.update({
+            where: { id: row.id },
+            data: { status: 'Awaiting Procurement' },
+          });
+        }
+      }
+
+      const head = rows[0];
+      await notify(
+        'Inventory',
+        'Store requested stock from Procurement',
+        `${group} for ${head.truckReg}: ${rows.map((r) => r.part).join(', ')} — ${created} line(s) raised by ${by}, ${reused} already on order.`,
+        'info',
+        // Procurement's task, NOT the Transport Manager's news: nothing waits on
+        // him until a priced PO is submitted (procurement.po_submitted), and
+        // copying him here put a second, unactionable notice about the same buy
+        // in his centre before the one he can decide. That submit — counted in
+        // openDecisionIds while the PO is Awaiting TM Approval — is what tells
+        // him the money question has arrived.
+        'Procurement,Head of Inventory',
+        {
+          module: 'Inventory',
+          eventKey: 'inventory.procurement_requested',
+          refId: group,
+          refLabel: head.truckReg,
+          actionRoles: ['Procurement', 'Head of Inventory'],
+        },
+      );
+
+      res.json({ ok: true, group, created, reused, skipped });
+    } catch (e: any) {
+      res.status(500).json({ error: e.message });
+    }
+  },
+);
 
 /**
  * The store floor's queue: every approved requisition waiting for a physical
@@ -5199,7 +6873,8 @@ app.get('/api/inventory-handoffs', authenticate, async (_req, res) => {
     where: { status: { in: ['Awaiting Pickup', 'Awaiting Procurement'] } },
     orderBy: { date: 'asc' },
   });
-  res.json(rows);
+  // The handoff queue names the truck the same way the request list does.
+  res.json(await withTruckLabels(rows));
 });
 
 /**
@@ -5215,6 +6890,14 @@ app.post('/api/inventory-handoffs/:reqId/pick', authenticate, authorize('Platfor
   const requisition = await prisma.inventoryRequisition.findUnique({ where: { id: req.params.reqId } });
   if (!requisition) return res.status(404).json({ error: 'Requisition not found' });
   const picked = Boolean(req.body.picked);
+  // A GUESS HERE WRITES A SHELF OFF: `picked: false` means the bin is empty,
+  // so stock goes to zero and a PO is raised. An absent flag used to read as
+  // false, which turned any caller that forgot it into a stock write-off.
+  if (typeof req.body.picked !== 'boolean') {
+    return res.status(400).json({
+      error: 'Say whether the part was picked (picked: true) or the bin is empty (picked: false).',
+    });
+  }
   if (picked) {
     if (requisition.status !== 'Awaiting Pickup') {
       return res.status(400).json({ error: 'This ticket is not awaiting a handover.' });
@@ -5268,7 +6951,7 @@ app.post('/api/inventory-handoffs/:reqId/pick', authenticate, authorize('Platfor
       status: 'Requested',
     },
   }).catch(() => null);
-  await notify('Inventory', 'Out of stock — procurement needed', `${requisition.part} is not on the shelf for ${requisition.truckReg}. A procurement task has been raised.`, 'warning', 'Head of Inventory,Procurement,Transport Manager', { module: 'Inventory', eventKey: 'inventory.out_of_stock', refId: requisition.id, refLabel: requisition.part, actionRoles: ['Head of Inventory', 'Procurement'] });
+  await notify('Inventory', 'Out of stock — procurement needed', `${requisition.part} is not on the shelf for ${requisition.truckReg}. A procurement task has been raised.`, 'warning', 'Head of Inventory,Procurement', { module: 'Inventory', eventKey: 'inventory.out_of_stock', refId: requisition.id, refLabel: requisition.part, actionRoles: ['Head of Inventory', 'Procurement'] });
   res.json(updated);
 });
 
@@ -5289,6 +6972,11 @@ app.post('/api/inventory-handoffs/:reqId/complete', authenticate, authorize('Pla
   if (!signature) {
     return res.status(400).json({ error: 'The mechanic must sign before the part leaves the store.' });
   }
+  // WHO COLLECTED IT — the name typed at the counter as the last step of the
+  // handover. It is stored on the ticket as its recipient, so a reprint of the
+  // delivery note names the person who walked away with the parts instead of
+  // the store officer who keyed the handover.
+  const collectedBy = String(req.body?.collectedBy || '').trim().slice(0, 120);
   const item = requisition.itemId
     ? await prisma.inventoryItem.findUnique({ where: { id: requisition.itemId } })
     : null;
@@ -5321,7 +7009,10 @@ app.post('/api/inventory-handoffs/:reqId/complete', authenticate, authorize('Pla
     await notify('Inventory', stock <= 0 ? 'Critical stockout' : 'Low stock alert',
       `${item.name} dropped to ${stock} on the shelf (threshold: ${item.reorderLevel}) after ${qty} × ${requisition.part} was released to ${requisition.truckReg}. Initiate procurement to replenish the line.`,
       stock <= 0 ? 'critical' : 'warning', 'Transport Manager,Head of Inventory,Store Floor Attendant,Procurement',
-      { module: 'Inventory', eventKey: 'inventory.low_stock', refId: item.id, refLabel: item.name, actionRoles: ['Procurement', 'Transport Manager'] });
+      // A STOCKOUT IS PROCUREMENT'S WORK (owner word, 24 Nov 2026: the bell is
+      // for actions the TM carries out). He still sees it in the centre — the
+      // audience keeps his seat — but it no longer counts as a decision of his.
+      { module: 'Inventory', eventKey: 'inventory.low_stock', refId: item.id, refLabel: item.name, actionRoles: ['Procurement'] });
   }
   const releasedValue = qty * wac;
   const updated = await prisma.inventoryRequisition.update({
@@ -5330,6 +7021,7 @@ app.post('/api/inventory-handoffs/:reqId/complete', authenticate, authorize('Pla
       status: 'Released',
       handoffAt: new Date(),
       pickedBy: requisition.pickedBy || actingUser(req),
+      recipient: collectedBy || requisition.recipient,
       signature,
       releasedQty: qty,
       releasedValue,
@@ -5361,7 +7053,7 @@ app.post('/api/inventory-handoffs/:reqId/complete', authenticate, authorize('Pla
  * part it is waiting on still sits between those two words, which is the gap
  * that let a truck go back to Available with its parts never arriving.
  */
-app.post('/api/inventory-requisitions/:id/receive', authenticate, authorize(...HOE_REVIEW_ROLES), async (req: any, res) => {
+app.post('/api/inventory-requisitions/:id/receive', authenticate, authorize(...ENGINEERING_DOOR_ROLES), async (req: any, res) => {
   const row = await prisma.inventoryRequisition.findUnique({ where: { id: req.params.id } });
   if (!row) return res.status(404).json({ error: 'Requisition not found.' });
   if (row.status === 'Received') return res.json(row);
@@ -5386,6 +7078,124 @@ app.post('/api/inventory-requisitions/:id/receive', authenticate, authorize(...H
       actionRoles: ['Head of Engineering', 'Engineering Manager'],
     });
   res.json(updated);
+});
+
+/**
+ * THE PART COMES BACK — the shelf takes it in, the truck gets its money back.
+ *
+ * The workshop asks for a part, the store hands it over, and the truck carries
+ * its value as indirect cost. Often nobody fits it, and it is walked back to the
+ * store. Until now that part stayed charged to the truck for ever and the shelf
+ * never saw it again.
+ *
+ * So the store confirms the return here: stock grows at exactly the cost the
+ * units left at (releasedValue ÷ releasedQty), a `Return` movement credits the
+ * truck the same value, and the ticket remembers how many units came back —
+ * full or partial, the ticket can be returned in more than one visit.
+ */
+app.post('/api/inventory-requisitions/:id/return', authenticate, authorize(...INVENTORY_WRITE_ROLES), async (req: any, res) => {
+  const row = await prisma.inventoryRequisition.findUnique({ where: { id: req.params.id } });
+  if (!row) return res.status(404).json({ error: 'Requisition not found.' });
+  if (!['Released', 'Received'].includes(row.status)) {
+    return res.status(400).json({
+      error: 'Only a part the store has already handed over can come back — this ticket never left the shelf.',
+    });
+  }
+  const released = Math.trunc(Number(row.releasedQty ?? row.quantity ?? 0));
+  const already = Math.trunc(Number((row as any).returnedQty ?? 0));
+  const remaining = Math.max(0, released - already);
+  if (remaining <= 0) {
+    return res.status(400).json({ error: 'Every unit on this ticket has already come back to the store.' });
+  }
+  const raw = req.body?.qty;
+  const asked = raw === undefined || raw === null || String(raw).trim() === ''
+    ? remaining
+    : Math.trunc(Number(raw));
+  if (!Number.isFinite(asked) || asked <= 0) {
+    return res.status(400).json({ error: 'qty is how many units came back — a positive whole number.' });
+  }
+  if (asked > remaining) {
+    return res.status(400).json({ error: 'Only ' + remaining + ' of ' + released + ' units are still out on this ticket.' });
+  }
+  const item = row.itemId ? await prisma.inventoryItem.findUnique({ where: { id: row.itemId } }) : null;
+  if (!item) {
+    return res.status(404).json({ error: 'The shelf line behind this ticket is gone — take it in through a stock count instead.' });
+  }
+  // THE COST IT LEFT AT, never today's price: a part bought for 4,000 and now
+  // costing 9,000 must credit exactly what the truck was charged.
+  const unitCost = released > 0 && row.releasedValue
+    ? Number(row.releasedValue) / released
+    : Number(row.unitCost ?? item.unitCost ?? 0);
+  const value = Math.round(asked * unitCost * 100) / 100;
+  /*
+   * A RETURN IS AN INBOUND (18 Nov 2026). It used to add the units and nothing
+   * else, so a part bought at 4,000 that came back after the line had re-blended
+   * to 6,000 re-entered a shelf that books it at 6,000 — the valuation drifted
+   * on every return, in the direction that flatters the store. The units now
+   * join the average at exactly what they left at, like any other receipt.
+   * `lastPurchasePrice` stays untouched: a return is not a vendor's price.
+   */
+  const onShelf = Math.max(0, Number(item.stock ?? 0));
+  const shelfWac = Number((item as any).currentWac ?? 0) || Number(item.unitCost ?? 0);
+  const stock = onShelf + asked;
+  const shelf = stock === 0 ? 'Out of Stock' : stock <= item.reorderLevel ? 'Low Stock' : 'In Stock';
+  const updatedItem = await prisma.inventoryItem.update({
+    where: { id: item.id },
+    data: {
+      stock,
+      status: shelf,
+      // A return is an inbound, not a vendor's price: the units join the blend
+      // at what they left at, and the market price stands.
+      ...shelfCost({
+        onShelf,
+        wac: shelfWac,
+        quantity: asked,
+        unitCost,
+        event: 'return',
+        lastPurchase: (item as any).lastPurchasePrice,
+      }),
+    },
+  });
+  const by = actingUser(req);
+  const reason = String(req.body?.reason || '').trim();
+  const note = reason || 'Not used — returned to the store';
+  const updated = await prisma.inventoryRequisition.update({
+    where: { id: row.id },
+    data: {
+      returnedQty: already + asked,
+      returnedValue: Math.round((Number((row as any).returnedValue ?? 0) + value) * 100) / 100,
+      returnedBy: by,
+      returnedAt: new Date(),
+      decisionNote: [row.decisionNote, `Returned ${asked} × ${row.part} to the store — ${note}`]
+        .filter(Boolean).join(' · '),
+    },
+  });
+  // The credit itself: a Return, not another Issue, so every report that reads
+  // the issue ledger can subtract it instead of being lifted by it.
+  await writeMovement({
+    itemId: item.id,
+    itemName: item.name,
+    sku: item.sku,
+    kind: 'Return',
+    quantity: asked,
+    unitCost,
+    value,
+    reference: row.id,
+    truckReg: row.truckReg,
+    note: row.part + ' — ' + note,
+    actedBy: by,
+  });
+  await notify('Inventory', 'Part returned to the store',
+    `${row.part} ×${asked} came back from ${row.truckReg} and is on the shelf again — ${Math.round(value).toLocaleString()} credited back off the truck. Taken in by ${by}.`,
+    'info', 'Engineering,Head of Inventory,Transport Manager,Inventory',
+    {
+      module: 'Inventory',
+      eventKey: 'inventory.part_returned',
+      refId: row.requestGroup || row.id,
+      refLabel: row.truckReg,
+      actionRoles: [],
+    });
+  res.json({ requisition: updated, item: updatedItem, returnedValue: value });
 });
 
 /**
@@ -5419,6 +7229,16 @@ app.post('/api/inventory/:id/reconcile', authenticate, authorize(...INVENTORY_WR
 app.post('/api/inventory/:id/release', authenticate, authorize(...INVENTORY_WRITE_ROLES), async (req, res) => {
   const qty = Number(req.body.qty ?? 0);
   const reqId = req.body.reqId as string | undefined;
+  // ONLY THE TRANSPORT MANAGER AUTHORIZES A PART. The role list that may write
+  // inventory includes the workshop, so the seat that RAISED a request could
+  // authorize it by calling this route directly — the "maintainer approves his
+  // own ask" hole, behind a button that the screen happened to show. The desk
+  // that raises tracks the ticket; the TM decides it.
+  if (!canAuthorizeRequest(req)) {
+    return res.status(403).json({
+      error: 'Only the Transport Manager authorizes a parts request — maintenance raises it and tracks it.',
+    });
+  }
   if (!reqId) return res.status(400).json({ error: 'Release requires a valid requisition ID.' });
   const requisition = await prisma.inventoryRequisition.findUnique({ where: { id: reqId } });
   // The Transport Manager approves what the Head of Engineering validated —
@@ -5432,11 +7252,17 @@ app.post('/api/inventory/:id/release', authenticate, authorize(...INVENTORY_WRIT
   // Awaiting Pickup until an attendant completes the handoff, or Awaiting
   // Procurement when the shelf cannot cover it. Stock moves only at Complete
   // Handoff, when the mechanic has signed.
+  // HIS OWN STAMP, BESIDE HIS OWN NAME (owner word, 25 Nov 2026). The request
+  // history printed the Head of Engineering's approval but never the Transport
+  // Manager's authorization — the one decision that releases money. Stamped
+  // here, where the spend is actually authorized.
   await prisma.inventoryRequisition.update({
     where: { id: reqId },
     data: {
       status: item.stock >= qty ? 'Awaiting Pickup' : 'Awaiting Procurement',
       handoffAt: new Date(),
+      tmApprovedBy: actingUser(req),
+      tmApprovedAt: new Date(),
     },
   });
   // Nothing physical has happened at approval — the stock move and the ledger
@@ -5490,7 +7316,7 @@ app.get('/api/procurement', authenticate, async (req, res) => {
   const rows = await prisma.procurementRequest.findMany({ orderBy: { createdAt: 'desc' } });
   // Storehouse masking (PRD §6): a cost-blind session gets the request, never
   // the money on it — not the estimate, not what receiving booked.
-  if (!userSeesCost(req)) {
+  if (!userSeesCostRead(req)) {
     return res.json(rows.map((r: any) => { const { unitPrice, receivedUnitCost, ...visible } = r; return visible; }));
   }
   res.json(rows);
@@ -5506,11 +7332,128 @@ app.get('/api/procurement', authenticate, async (req, res) => {
  */
 app.post('/api/procurement', authenticate, authorize('Platform Admin', 'Transport Manager', 'Parts & Store', 'Procurement', 'Procurement Officer', 'Procurement Manager', 'Procurement Clerk', 'Head of Procurement', 'Purchasing Officer', 'Buyer', 'Engineering'), async (req, res) => {
   const b = req.body || {};
+  /**
+   * ONE REQUEST, MANY ITEMS (owner word, 25 Nov 2026).
+   *
+   * "This particular truck needs battery, brake pad, oil and grease" — the
+   * store had to send four separate requests, one after the other, and each
+   * one was approved, priced and received on its own. A request now carries
+   * every line the truck needs: all of them share one buying reference, so the
+   * store sees one card, Procurement approves it once, and the Transport
+   * Manager signs one amount instead of four.
+   *
+   * Each line is still its own ledger row — receiving books stock line by line
+   * — but they are raised, approved and rejected as one request.
+   */
+  if (Array.isArray(b.lines) && b.lines.length) {
+    const wanted = (b.lines as any[])
+      .map((l) => ({
+        partName: String(l?.partName || l?.name || '').trim(),
+        quantity: Math.trunc(Number(l?.quantity)),
+        sku: String(l?.sku || '').trim(),
+        category: String(l?.category || '').trim(),
+        itemId: String(l?.itemId || '').trim(),
+      }))
+      .filter((l) => l.partName && Number.isFinite(l.quantity) && l.quantity > 0);
+    if (!wanted.length) {
+      return res.status(400).json({ error: 'Add at least one item and how many are needed.' });
+    }
+    const truckReg = String(b.truckReg || '').trim() || null;
+    const note = String(b.note || '').trim() || null;
+    const requestedBy = String(b.requestedBy || (req.user as any)?.name || '').trim() || null;
+    const source = String(b.source || 'Store').trim() || 'Store';
+    // ONE OPEN BUY PER PART still holds across the whole batch: a line already
+    // with the desk is reported back, never silently doubled.
+    const openBuyStatuses = ['Requested', 'Sourcing', 'Queried', 'Awaiting TM Approval', 'Approved', 'Awaiting Receipt Approval'];
+    try {
+      const linkedId = await nextPurchaseOrderNo();
+      const created: any[] = [];
+      const skipped: string[] = [];
+      for (const line of wanted) {
+        if (line.sku) {
+          const open = await prisma.procurementRequest.findFirst({
+            where: { sku: line.sku, kind: 'Part', status: { in: openBuyStatuses } },
+          });
+          if (open) {
+            skipped.push(line.partName);
+            continue;
+          }
+        }
+        // Budgeted at today's price, the same rule the single raise uses: last
+        // delivery first, the shelf blend as the fallback. Procurement still
+        // owns the quote.
+        const shelf = line.itemId
+          ? await prisma.inventoryItem.findUnique({ where: { id: line.itemId } })
+          : line.sku
+            ? await prisma.inventoryItem.findFirst({ where: { sku: line.sku } })
+            : null;
+        const lastPaid = Number((shelf as any)?.lastPurchasePrice ?? 0);
+        const budget = lastPaid > 0 ? lastPaid : Number(shelf?.unitCost ?? 0);
+        created.push(
+          await prisma.procurementRequest.create({
+            data: {
+              partName: line.partName,
+              quantity: line.quantity,
+              linkedId,
+              truckReg,
+              note,
+              requestedBy,
+              source,
+              status: 'Requested',
+              kind: 'Part',
+              sku: line.sku || null,
+              category: line.category || null,
+              itemId: line.itemId || null,
+              unitPrice: budget > 0 ? budget : null,
+            },
+          }),
+        );
+      }
+      if (!created.length) {
+        return res.status(409).json({
+          error: `Every one of those items is already with the buying desk (${skipped.join(', ')}). Receive or reject those requests first.`,
+          skipped,
+        });
+      }
+      // The buying desk approves first; the Transport Manager is told when that
+      // has happened, never before (see /procurement/:id/review).
+      await notify(
+        'Procurement',
+        `Purchase request — ${created.length} item(s)`,
+        `${linkedId} • ${created.map((r) => `${r.partName} ×${r.quantity}`).join(', ')}` +
+          (truckReg ? ` for ${truckReg}` : '') +
+          ` — raised by ${requestedBy || 'the store'}. Approve it and it goes to the Transport Manager.`,
+        'info',
+        'Procurement,Head of Procurement',
+        {
+          module: 'Procurement',
+          eventKey: 'procurement.request_raised',
+          refId: created[0].id,
+          refLabel: linkedId,
+          actionRoles: [],
+        },
+      );
+      return res.json({
+        ok: true,
+        linkedId,
+        created: created.length,
+        skipped,
+        rows: userSeesCost(req) ? created : created.map((r) => stripPoCost(r)),
+      });
+    } catch (e: any) {
+      console.error('POST /api/procurement (lines) failed:', e?.message || e);
+      return res.status(500).json({ error: e?.message || 'Could not raise the procurement request.' });
+    }
+  }
   const data: any = {};
   for (const key of ['partName', 'quantity', 'linkedId', 'truckReg', 'kind', 'unitPrice', 'vendor', 'status', 'requestedBy', 'note', 'source', 'sku', 'category', 'itemId']) {
     if (b[key] !== undefined && b[key] !== null) data[key] = b[key];
   }
   if (!String(data.partName ?? '').trim()) return res.status(400).json({ error: 'partName is required — what is being bought?' });
+  // PO-APPROVAL-GATE: approval is earned by submitting, never set at intake.
+  if (['Awaiting TM Approval', 'Approved', 'Procured'].includes(String(data.status || '')) && String(data.kind ?? 'Part') !== 'Fuel') {
+    data.status = 'Requested';
+  }
   const qty = Math.trunc(Number(b.quantity));
   if (!Number.isFinite(qty) || qty <= 0) return res.status(400).json({ error: 'quantity must be a positive whole number' });
   data.quantity = qty;
@@ -5533,20 +7476,26 @@ app.post('/api/procurement', authenticate, authorize('Platform Admin', 'Transpor
     if (openForSku) return res.status(409).json({ error: `Already on the desk as ${openForSku.linkedId} — receive or reject that one first.` });
   }
   if (!String(data.linkedId ?? '').trim()) {
-    // The buying reference the board groups by — a generated PO tag when the
+    // The buying reference the board groups by — a generated PO number when the
     // client sent none, so the row is still one source of truth on its board.
-    data.linkedId = 'PO-' + Date.now().toString(36).toUpperCase();
+    data.linkedId = await nextPurchaseOrderNo();
   }
-  // The price follows the part: picking a shelf line that already carries a
-  // cost fills the agreed figure, so whoever raises the buy does not retype a
-  // number the shelf book already knows. A blank line stays blank.
+  // A BUY IS BUDGETED AT TODAY'S PRICE (owner word, 18 Nov 2026).
+  //
+  // The shelf carries two figures: the blended cost (what the storehouse is
+  // worth and what a truck is charged) and the price of the last delivery (what
+  // the market asked). A purchase order pre-fills from the LAST PURCHASE, not
+  // the blend — budgeting a March buy off a six-month average under-funds the
+  // buy. The blend is only the fallback for a line that never carried a price.
   if (data.unitPrice == null) {
     const shelf = data.itemId
       ? await prisma.inventoryItem.findUnique({ where: { id: String(data.itemId) } })
       : data.sku
         ? await prisma.inventoryItem.findFirst({ where: { sku: String(data.sku).trim() } })
         : null;
-    if (shelf && Number(shelf.unitCost) > 0) data.unitPrice = shelf.unitCost;
+    const lastPaid = Number((shelf as any)?.lastPurchasePrice ?? 0);
+    const budget = lastPaid > 0 ? lastPaid : Number(shelf?.unitCost ?? 0);
+    if (budget > 0) data.unitPrice = budget;
   }
   if (b.date !== undefined) {
     const raw = String(b.date ?? '').trim();
@@ -5563,6 +7512,33 @@ app.post('/api/procurement', authenticate, authorize('Platform Admin', 'Transpor
     // The reply is read by whoever raised it: a store session gets its PO back
     // without the money, the same masking GET applies to the list.
     const created = await prisma.procurementRequest.create({ data });
+    // A BUY IS THE TRANSPORT MANAGER'S TO APPROVE (owner word, 17 Nov 2026) —
+    // WHEN PROCUREMENT SENDS IT TO HIM. A raise sits at 'Requested' until the
+    // buying desk submits it, so the raise is the buying desk's NEWS, not the
+    // TM's work: an actionRoles of ['Transport Manager'] here put POs he could
+    // not yet decide into his queue next to the ones he could. The actionable
+    // alert is the submit ('PO awaiting your approval'); the store is not copied
+    // on every buy any more — a PO it raised is already on its own request page.
+    try {
+      const asker = String((created as any).requestedBy || req.user?.name || req.user?.role || 'the desk');
+      await notify(
+        'Procurement',
+        'Purchase request — ' + created.partName + ' (' + created.quantity + ')',
+        (created.linkedId || 'PO') + ' • ' + created.quantity + ' × ' + created.partName +
+          (created.vendor ? ' from ' + created.vendor : '') +
+          ' — raised by ' + asker + ((created as any).source ? ' (' + (created as any).source + ')' : '') +
+          '. With the buying desk until it is sent to the Transport Manager.',
+        'info',
+        'Procurement,Head of Procurement',
+        {
+          module: 'Procurement',
+          eventKey: 'procurement.request_raised',
+          refId: created.id,
+          refLabel: created.linkedId || created.partName,
+          actionRoles: [],
+        },
+      );
+    } catch (_) { /* the request stands even if the alert fails */ }
     res.json(userSeesCost(req) ? created : stripPoCost(created));
   } catch (e: any) {
     console.error('POST /api/procurement failed:', e?.message || e);
@@ -5580,10 +7556,29 @@ app.patch('/api/procurement/:id', authenticate, authorize('Platform Admin', 'Tra
   if (String(req.body?.status || '') === 'Procured' && before.kind !== 'Fuel') {
     return res.status(400).json({ error: 'Receiving is the only way to close a part PO — it books the stock, the cost and the receipt. Fuel POs still close here.' });
   }
+  // PO-APPROVAL-GATE: approval is its own act (POST …/submit, …/decision).
+  const APPROVAL_STATES = ['Awaiting TM Approval', 'Approved', 'Awaiting Receipt Approval'];
+  const askedStatus = String(req.body?.status || '');
+  if (APPROVAL_STATES.includes(askedStatus) && askedStatus !== before.status) {
+    return res.status(400).json({ error: 'Use Submit to TM / the Transport Manager\'s Approve to move a PO into approval.' });
+  }
+  if (APPROVAL_STATES.includes(before.status) && before.kind !== 'Fuel') {
+    const touchesDeal = (req.body?.unitPrice !== undefined && Number(req.body.unitPrice) !== Number(before.unitPrice))
+      || (req.body?.vendor !== undefined && String(req.body.vendor || '') !== String(before.vendor || ''));
+    if (touchesDeal) {
+      return res.status(409).json({ error: 'The vendor and quoted price are with the Transport Manager — they cannot change after submission.' });
+    }
+    if (askedStatus && !['Rejected'].includes(askedStatus) && askedStatus !== before.status) {
+      return res.status(409).json({ error: 'This PO is in the approval flow — it moves by the Transport Manager\'s decision or by receiving.' });
+    }
+  }
   // Whitelist: the board may move the status and correct the agreed figures,
   // never write the receipt columns by hand.
   const patch: any = {};
-  for (const k of ['status', 'vendor', 'note', 'requestedBy']) {
+  // A rejection is only useful if it says WHY (owner word, 25 Nov 2026: the
+  // store was left guessing on 25 declined buys). The reason now travels with
+  // the status and is read back on the store's own card.
+  for (const k of ['status', 'vendor', 'note', 'requestedBy', 'decisionNote']) {
     if (req.body?.[k] !== undefined) patch[k] = req.body[k];
   }
   // Money is a cost-role write: the store may move a PO's status, never its
@@ -5594,6 +7589,13 @@ app.patch('/api/procurement/:id', authenticate, authorize('Platform Admin', 'Tra
     if (!Number.isFinite(price) || price < 0) return res.status(400).json({ error: 'unitPrice must be a non-negative number' });
     patch.unitPrice = price;
   }
+  // FUEL-PRICE-REQUIRED: a fuel PO is received only with its price per litre.
+  if (req.body.status === 'Procured' && before.status !== 'Procured' && before.kind === 'Fuel') {
+    const poPrice = Number(patch.unitPrice ?? before.unitPrice ?? 0);
+    if (!(poPrice > 0)) {
+      return res.status(400).json({ error: 'Set the price per litre on this fuel PO before receiving it — the tank\'s blended cost depends on it.' });
+    }
+  }
   const pr = await prisma.procurementRequest.update({ where: { id: req.params.id }, data: patch });
   if (req.body.status === 'Procured' && before.status !== 'Procured') {
     if (before.kind === 'Fuel') {
@@ -5602,19 +7604,16 @@ app.patch('/api/procurement/:id', authenticate, authorize('Platform Admin', 'Tra
       // Refusing a second receive keeps one delivery = one tank row.
       try {
         const fuelType = LUBRICANT_TYPES.includes(before.linkedId) ? before.linkedId : 'Diesel';
-        const stock = await prisma.lubricantStock.update({
-          where: { fuelType },
-          data: { quantity: { increment: before.quantity } },
-        });
-        const count = await prisma.lubricantRestock.count();
-        const row = await prisma.lubricantRestock.create({
-          data: {
-            reference: lubricantRef(fuelType, count + 1),
-            fuelType,
-            quantity: before.quantity,
-            loggedBy: 'PO ' + before.id.slice(0, 8) + ' — received by ' + actingUser(req),
-            unitCost: before.unitPrice ?? null,
-          },
+        // RECEIVING A FUEL PO IS AN INBOUND, NOT A STOCK COUNT (18 Nov 2026).
+        // This door used to add the litres and leave `wac` untouched, so a
+        // delivery received through procurement priced nothing and the tank
+        // carried litres the pump had no cost for. It lands through the same
+        // fuelInbound() the lubricant desk uses.
+        const { stock, row } = await fuelInbound({
+          fuelType,
+          quantity: before.quantity,
+          unitCost: Number(pr.unitPrice ?? 0) > 0 ? Number(pr.unitPrice) : null,
+          loggedBy: 'PO ' + before.id.slice(0, 8) + ' — received by ' + actingUser(req),
         });
         await notify('Fuel & Lubricant', fuelType + ' delivery received',
           '+' + before.quantity.toLocaleString() + ' ' + lubricantUnit(fuelType) + ' received against PO ' + before.id.slice(0, 8) +
@@ -5622,13 +7621,151 @@ app.patch('/api/procurement/:id', authenticate, authorize('Platform Admin', 'Tra
           'success', 'Lubricant,Lubricant Manager,Fleet Operations,Transport Manager',
           { module: 'Fuel & Lubricant', eventKey: 'fuel.restocked', refId: row.id, refLabel: row.reference });
       } catch (e: any) {
+        // The tank refused the delivery (overflow) or the write failed: the PO
+        // goes back where it was, because the litres never landed and a
+        // "Procured" sticker on them would hide that.
         console.error('fuel PO receive failed:', e.message);
+        await prisma.procurementRequest
+          .update({ where: { id: before.id }, data: { status: before.status, receivedAt: null, receivedBy: null } })
+          .catch(() => {});
       }
     } else {
       await notify('Engineering', 'Part Procured', `Procurement request ${pr.id} (${pr.partName}) marked as Procured.`, 'success', undefined, { module: 'Engineering', eventKey: 'parts.procured', refId: pr.id, refLabel: pr.partName });
     }
   }
+  // A DECLINED BUY MUST TELL THE DESK THAT ASKED (owner word, 25 Nov 2026).
+  // Twenty-five store requests were rejected with no reason and no notice: the
+  // store saw the card disappear from its board and re-raised the same buy.
+  if (String(pr.status) === 'Rejected' && String(before.status) !== 'Rejected') {
+    const why = String(patch.decisionNote ?? before.decisionNote ?? '').trim();
+    const asker =
+      String(before.source || 'Store') === 'Engineering' ? 'Engineering,Engineering & Maintenance'
+      : String(before.source || 'Store') === 'TM' ? 'Transport Manager'
+      : 'Parts & Store,Inventory,Head of Inventory';
+    try {
+      await notify(
+        'Procurement',
+        'Purchase request declined',
+        `${pr.linkedId || pr.partName} • ${pr.partName} ×${pr.quantity}` +
+          (pr.truckReg ? ` for ${pr.truckReg}` : '') +
+          ` was declined by Procurement${why ? ': ' + why : '.'}`,
+        'warning',
+        asker,
+        {
+          module: 'Procurement',
+          eventKey: 'procurement.po_rejected',
+          refId: pr.id,
+          refLabel: pr.linkedId || pr.partName,
+          actionRoles: [],
+        },
+      );
+    } catch (e: any) {
+      console.error('[po] rejected notice failed:', e?.message || e);
+    }
+  }
   res.json(userSeesCost(req) ? pr : stripPoCost(pr));
+});
+
+/**
+ * A RECEIVED BUY CAN BE PRICED AGAIN — ON THE RECORD (owner report, 30 Nov 2026).
+ *
+ * PO-00051 was received on 28 Nov at ₦8,000 a unit where the same part cost
+ * ₦80,000 three days earlier: one zero, and ₦144,000 of spend that no report
+ * would ever show. The buying desk had no door for it — receive refuses a PO
+ * that is already received, and the price field only lives on a PO still in the
+ * chain — so the receipt was left lying on the books.
+ *
+ * This is that one correction: restate what was paid, keep who / when / why on
+ * the row, and let the shelf follow only when the units on it are still the ones
+ * this PO landed. A line that was deleted or re-booked elsewhere (exactly what
+ * happened to PO-00051) is a books-only correction, and the answer says so.
+ */
+app.post('/api/procurement/:id/correct-cost', authenticate, authorize(...COST_VISIBLE_ROLES), async (req: any, res: any) => {
+  try {
+    const po = await prisma.procurementRequest.findUnique({ where: { id: req.params.id } });
+    if (!po) return res.status(404).json({ error: 'Procurement request not found.' });
+    if (po.kind === 'Fuel') {
+      return res.status(400).json({ error: 'A fuel delivery is priced on the fuel desk, where its tank row was written — correct it there.' });
+    }
+    if (String(po.status) !== 'Procured' || !po.receivedAt) {
+      return res.status(409).json({ error: 'Only a received part PO has a paid price to correct — a PO still in the chain is repriced by quoting it again.' });
+    }
+    const next = Number(req.body?.unitPrice);
+    if (!Number.isFinite(next) || next <= 0) return res.status(400).json({ error: 'Enter the price actually paid per unit.' });
+    if (next > 1000000000) return res.status(400).json({ error: 'That unit cost looks like a typo — over ₦1bn per unit.' });
+    const was = Number(po.receivedUnitCost ?? po.unitPrice ?? 0);
+    if (Math.abs(next - was) < 0.01) return res.status(400).json({ error: 'That is already the price recorded on the receipt.' });
+    const why = String(req.body?.reason || '').trim();
+    if (!why) return res.status(400).json({ error: 'Say why the price is being corrected — the note is the audit trail.' });
+    const naira = (n: number) => '₦' + Math.round(n).toLocaleString('en-NG');
+    const actor = actingUser(req);
+    const stamp = new Date().toLocaleString('en-GB', {
+      timeZone: 'Africa/Lagos', day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit',
+    });
+    const trail = 'Price corrected ' + stamp + ' by ' + actor + ': ' + naira(was) + ' → ' + naira(next) + ' per unit — ' + why;
+
+    const qty = Number(po.receivedQty ?? po.quantity) || 0;
+    const item = po.itemId
+      ? await prisma.inventoryItem.findUnique({ where: { id: po.itemId } }).catch(() => null)
+      : null;
+    let shelf = { revalued: false, note: "the shelf was left alone — this PO's line is no longer on it" };
+    if (item) {
+      const onShelf = Math.max(0, Number(item.stock) || 0);
+      const wac = Number((item as any).currentWac ?? 0) || Number(item.unitCost ?? 0);
+      // Units already given out were costed at the wrong figure; the shelf's
+      // blend can no longer be restated from this receipt alone, so it is left
+      // for the desk to see instead of being half-corrected here.
+      const issued = await prisma.inventoryMovement.count({
+        where: { itemId: item.id, kind: 'Issue', actedAt: { gte: po.receivedAt } },
+      });
+      if (onShelf < qty || issued > 0) {
+        shelf = { revalued: false, note: 'the shelf was left alone — some of those units have already been issued' };
+      } else {
+        const blended = onShelf > 0
+          ? Math.round(((onShelf * wac + qty * (next - was)) / onShelf) * 100) / 100
+          : Math.round(next * 100) / 100;
+        await prisma.inventoryItem.update({
+          where: { id: item.id },
+          data: { unitCost: blended, currentWac: blended },
+        });
+        // The old Purchase row stays as it was written; the revaluation is its
+        // own ledger line, so the books show the change instead of hiding it.
+        await writeMovement({
+          itemId: item.id, itemName: item.name, sku: item.sku, kind: 'Correction',
+          quantity: 0, unitCost: next, value: Math.round(qty * (next - was) * 100) / 100,
+          vendor: po.vendor || '', reference: 'PO ' + po.linkedId,
+          note: 'Receipt repriced ' + naira(was) + ' → ' + naira(next) + ' on ' + po.linkedId + ' — ' + why,
+          actedBy: actor,
+        });
+        shelf = { revalued: true, note: 'the shelf now carries ' + naira(blended) + ' a unit' };
+      }
+    }
+
+    const updated = await prisma.procurementRequest.update({
+      where: { id: po.id },
+      data: {
+        unitPrice: next,
+        receivedUnitCost: next,
+        decisionNote: [po.decisionNote, trail].filter(Boolean).join(' · ').slice(0, 900),
+      },
+    });
+    await prisma.auditLog.create({
+      data: {
+        user: actor, module: 'Procurement', action: 'Corrected a received price',
+        record: ((po.linkedId || po.partName) + ' ' + naira(was) + ' → ' + naira(next)).slice(0, 120),
+        device: 'Web', ip: (req.headers['x-forwarded-for'] || req.socket?.remoteAddress || '—').toString(),
+      },
+    }).catch(() => {});
+    await notify('Procurement', 'A received price was corrected',
+      po.partName + ' on ' + po.linkedId + ': ' + naira(was) + ' → ' + naira(next) + ' a unit, corrected by ' + actor + ' — ' + why + '. ' + shelf.note + '.',
+      'warning', 'Procurement,Transport Manager,Head of Inventory,Inventory',
+      { module: 'Procurement', eventKey: 'procurement.price_corrected', refId: po.id, refLabel: po.linkedId || po.partName },
+    ).catch(() => {});
+    res.json({ request: updated, shelf });
+  } catch (e: any) {
+    console.error('PO cost correction failed:', e?.message || e);
+    res.status(500).json({ error: e?.message || 'Could not correct that price.' });
+  }
 });
 
 // --- PROCUREMENT & DOCUMENTS (PRD, 6 Nov 2026) -----------------------------
@@ -5805,13 +7942,220 @@ app.post('/api/procurement/documents', authenticate, authorize(...VENDOR_WRITE_R
  * out, and the requesting desk told the part is available. Refuses a PO that
  * was already received so one delivery can never add its stock twice.
  */
-app.post('/api/procurement/:id/receive', authenticate, authorize(...VENDOR_WRITE_ROLES), express.json({ limit: '16mb' }), async (req: any, res) => {
+/*
+ * PO-APPROVAL-GATE — TM Procurement PRD §1. Procurement cannot spend company
+ * money without the Transport Manager's explicit authorization: a part PO
+ * carries its vendor and quoted unit cost to the TM, who approves it (the
+ * quote is frozen as the figure later receipts are measured against, PRD §3)
+ * or queries it back with a note.
+ */
+const PO_DECIDER_ROLES = ['Transport Manager', 'Platform Admin'];
+app.post('/api/procurement/:id/submit', authenticate, authorize(...VENDOR_WRITE_ROLES), async (req: any, res) => {
+  try {
+    const po = await prisma.procurementRequest.findUnique({ where: { id: req.params.id } });
+    if (!po) return res.status(404).json({ error: 'Procurement request not found' });
+    if (po.kind === 'Fuel') return res.status(400).json({ error: 'Fuel POs are raised by the Transport Manager himself.' });
+    // A Draft PO is a draft: submitting it is exactly what this route is for.
+    if (!['Draft', 'Requested', 'Sourcing', 'Queried'].includes(po.status)) {
+      return res.status(409).json({ error: 'Only a draft PO can be submitted — this one is ' + po.status + '.' });
+    }
+    const vendor = String(req.body?.vendor ?? po.vendor ?? '').trim();
+    const quoted = Number(req.body?.unitPrice ?? po.unitPrice);
+    if (!vendor) return res.status(400).json({ error: 'Name the vendor this part will be bought from.' });
+    if (!Number.isFinite(quoted) || quoted <= 0) return res.status(400).json({ error: 'Enter the quoted unit cost — the Transport Manager approves an amount, not a blank.' });
+    const justification = String(req.body?.note ?? po.note ?? '').trim();
+    const updated = await prisma.procurementRequest.update({
+      where: { id: po.id },
+      data: {
+        vendor, unitPrice: quoted, quotedUnitCost: quoted, note: justification || po.note,
+        status: 'Awaiting TM Approval', submittedAt: new Date(), submittedBy: actingUser(req),
+        decisionNote: null, approvedAt: null, approvedBy: null,
+      },
+    });
+    const total = quoted * updated.quantity;
+    void notify('Procurement', 'PO awaiting your approval',
+      updated.linkedId + ' • ' + updated.quantity + ' × ' + updated.partName + ' from ' + vendor +
+        ' at ₦' + Math.round(quoted).toLocaleString('en-NG') + ' each (₦' + Math.round(total).toLocaleString('en-NG') + ').',
+      'warning', 'Transport Manager,Platform Admin', {
+        module: 'Procurement', eventKey: 'procurement.po_submitted', refId: updated.id, refLabel: updated.linkedId,
+        actionRoles: ['Transport Manager'],
+      });
+    res.json(updated);
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || 'Could not submit the PO.' });
+  }
+});
+app.post('/api/procurement/:id/decision', authenticate, authorize(...PO_DECIDER_ROLES), async (req: any, res) => {
+  try {
+    const po = await prisma.procurementRequest.findUnique({ where: { id: req.params.id } });
+    if (!po) return res.status(404).json({ error: 'Procurement request not found' });
+    if (po.status !== 'Awaiting TM Approval') return res.status(409).json({ error: 'This PO is not waiting for a decision — it is ' + po.status + '.' });
+    const approve = req.body?.approve === true;
+    const note = String(req.body?.note || '').trim();
+    if (!approve && !note) return res.status(400).json({ error: 'Say why — Procurement needs to know what to change (e.g. find a cheaper vendor).' });
+    const by = actingUser(req);
+    const data = approve
+      ? { status: 'Approved', approvedAt: new Date(), approvedBy: by, decisionNote: note || null, quotedUnitCost: po.quotedUnitCost ?? po.unitPrice }
+      : { status: 'Queried', decisionNote: note, approvedAt: null, approvedBy: null };
+    /**
+     * ONE REQUEST, ONE SIGNATURE (owner word, 25 Nov 2026).
+     *
+     * A truck's four items are raised and approved as one request now, so they
+     * are signed as one: approving the request approves every line of it. Only
+     * a buy carrying a generated reference (PO-…) groups — a legacy row whose
+     * linked reference is a shelf SKU stays exactly one decision.
+     */
+    const groupRef = String(po.linkedId || '').trim();
+    const siblings = groupRef.startsWith('PO-')
+      ? await prisma.procurementRequest.findMany({
+          where: { linkedId: groupRef, status: 'Awaiting TM Approval' },
+          select: { id: true },
+        })
+      : [];
+    const ids = siblings.length > 1 ? siblings.map((s) => s.id) : [po.id];
+    await prisma.procurementRequest.updateMany({ where: { id: { in: ids } }, data });
+    const updated = (await prisma.procurementRequest.findUnique({ where: { id: po.id } })) || po;
+    void notify('Procurement', approve ? 'PO approved — you may buy' : 'PO queried by the Transport Manager',
+      updated.linkedId + ' • ' + updated.partName + (approve ? ' approved by ' + by + '.' : ': ' + note),
+      approve ? 'success' : 'warning', VENDOR_WRITE_ROLES.filter((r) => !PO_DECIDER_ROLES.includes(r)).join(','), {
+        module: 'Procurement', eventKey: approve ? 'procurement.po_approved' : 'procurement.po_queried',
+        refId: updated.id, refLabel: updated.linkedId, actionRoles: ['Procurement'],
+      });
+    res.json(updated);
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || 'Could not save the decision.' });
+  }
+});
+/**
+ * THE BUYING DESK APPROVES FIRST (owner word, 25 Nov 2026).
+ *
+ * A store request used to sit on two desks at once: Procurement saw a row it
+ * had no clean way to move, and the Transport Manager's inbox carried the same
+ * request before anyone had looked at it — "two of them see the same thing".
+ *
+ * The chain is now store → Procurement → Transport Manager. Procurement reads
+ * the request and either approves it (it then reaches the TM's queue with the
+ * budgeted amount, and any vendor or quote they already know) or declines it
+ * with a reason that goes straight back to the store. The TM never sees a
+ * request that hasn't been through them.
+ *
+ * One decision covers the whole request: every open line sharing the buying
+ * reference moves together, so a four-item request is one approval, not four.
+ */
+app.post('/api/procurement/:id/review', authenticate, authorize(...VENDOR_WRITE_ROLES), async (req: any, res) => {
+  try {
+    const po = await prisma.procurementRequest.findUnique({ where: { id: req.params.id } });
+    if (!po) return res.status(404).json({ error: 'Procurement request not found.' });
+    if (po.kind === 'Fuel') {
+      return res.status(400).json({ error: 'Fuel buys are raised by the Transport Manager himself — this desk receives them.' });
+    }
+    const OPEN = ['Draft', 'Requested', 'Sourcing', 'Queried'];
+    if (!OPEN.includes(String(po.status))) {
+      return res.status(409).json({
+        error: `This request is not waiting on Procurement review — it is ${po.status}.`,
+      });
+    }
+    const approve = req.body?.approve === true;
+    const note = String(req.body?.note || '').trim();
+    const by = actingUser(req);
+    // The whole request moves together: siblings share one buying reference.
+    const siblings = String(po.linkedId || '').trim()
+      ? await prisma.procurementRequest.findMany({
+          where: { linkedId: String(po.linkedId).trim(), kind: 'Part', status: { in: OPEN } },
+        })
+      : [];
+    const rows = siblings.length ? siblings : [po];
+    const ids = rows.map((r) => r.id);
+
+    if (!approve) {
+      if (!note) return res.status(400).json({ error: 'Say why this request is being rejected — the store reads the reason.' });
+      await prisma.procurementRequest.updateMany({
+        where: { id: { in: ids } },
+        data: { status: 'Rejected', decisionNote: note },
+      });
+      const asker =
+        String(po.source || 'Store') === 'Engineering' ? 'Engineering,Engineering & Maintenance'
+        : String(po.source || 'Store') === 'TM' ? 'Transport Manager'
+        : 'Parts & Store,Inventory,Head of Inventory';
+      await notify(
+        'Procurement',
+        'Purchase request declined',
+        `${po.linkedId || po.partName} • ${rows.map((r) => r.partName).join(', ')}${po.truckReg ? ' for ' + po.truckReg : ''} — declined by ${by}: ${note}`,
+        'warning',
+        asker,
+        {
+          module: 'Procurement',
+          eventKey: 'procurement.po_rejected',
+          refId: po.id,
+          refLabel: po.linkedId || po.partName,
+          actionRoles: [],
+        },
+      );
+      return res.json({ ok: true, group: po.linkedId, rejected: rows.length, status: 'Rejected' });
+    }
+
+    // Approved: the buy now belongs to the Transport Manager's queue. Each line
+    // keeps its own budgeted figure; a vendor or quote given here is applied to
+    // every line that carries no figure of its own.
+    const vendor = String(req.body?.vendor ?? po.vendor ?? '').trim();
+    const quoted = Number(req.body?.unitPrice ?? 0);
+    const now = new Date();
+    let total = 0;
+    for (const row of rows) {
+      const rowPrice = Number(row.unitPrice ?? 0) > 0 ? Number(row.unitPrice) : Number.isFinite(quoted) && quoted > 0 ? quoted : 0;
+      total += rowPrice * row.quantity;
+      await prisma.procurementRequest.update({
+        where: { id: row.id },
+        data: {
+          status: 'Awaiting TM Approval',
+          submittedAt: now,
+          submittedBy: by,
+          decisionNote: note || null,
+          approvedAt: null,
+          approvedBy: null,
+          ...(vendor ? { vendor } : {}),
+          ...(rowPrice > 0 ? { unitPrice: rowPrice, quotedUnitCost: rowPrice } : {}),
+        },
+      });
+    }
+    await notify(
+      'Procurement',
+      'PO awaiting your approval',
+      `${po.linkedId || po.partName} • ${rows.length} line(s)${po.truckReg ? ' for ' + po.truckReg : ''}` +
+        (total > 0 ? ` at about ₦${Math.round(total).toLocaleString('en-NG')}` : '') +
+        ` — approved by Procurement (${by}) and sent to you.`,
+      'warning',
+      'Transport Manager,Platform Admin',
+      {
+        module: 'Procurement',
+        eventKey: 'procurement.po_submitted',
+        refId: po.id,
+        refLabel: po.linkedId || po.partName,
+        actionRoles: ['Transport Manager'],
+      },
+    );
+    res.json({ ok: true, group: po.linkedId, approved: rows.length, status: 'Awaiting TM Approval' });
+  } catch (e: any) {
+    res.status(500).json({ error: e?.message || 'Could not save the review.' });
+  }
+});
+
+// RECEIPT-NEEDS-TM: the receive logic, run on the desk's Receive (to HOLD the
+// receipt) and again on the Transport Manager's confirmation (to LAND it).
+const procurementReceive = async (req: any, res: any) => {
   try {
     const po = await prisma.procurementRequest.findUnique({ where: { id: req.params.id } });
     if (!po) return res.status(404).json({ error: 'Procurement request not found' });
     if (po.status === 'Procured') return res.status(409).json({ error: 'This PO is already received — its stock was booked once already.' });
     if (po.kind === 'Fuel') return res.status(400).json({ error: 'Fuel deliveries are received on the fuel desk — this desk books parts and equipment.' });
     if (po.status === 'Rejected') return res.status(409).json({ error: 'That request was rejected — reopen it on the inbox before receiving.' });
+    if (po.status === 'Awaiting Receipt Approval') {
+      return res.status(409).json({ error: 'This delivery is waiting for the Transport Manager to confirm the receipt — it enters stock once he approves.' });
+    }
+    // PO-APPROVAL-GATE: no company money moves before the Transport Manager signs.
+    if (po.status !== 'Approved') {
+      return res.status(409).json({ error: 'This PO is not approved yet — add the vendor and quoted unit cost, submit it to the Transport Manager, and receive it once approved.' });
+    }
     const b = req.body || {};
     const qty = Math.trunc(Number(b.quantity ?? po.quantity));
     if (!Number.isFinite(qty) || qty <= 0) return res.status(400).json({ error: 'Quantity received must be a positive whole number.' });
@@ -5833,9 +8177,12 @@ app.post('/api/procurement/:id/receive', authenticate, authorize(...VENDOR_WRITE
         .catch(() => null);
     }
 
-    // Proof of purchase is mandatory (PRD §5): receipt, invoice, waybill or B/L.
+    // Proof of purchase is OPTIONAL (owner word, 18 Nov 2026: "make upload
+    // invoice optional"). A delivery is booked when the goods physically land;
+    // the invoice often follows by email days later, and the desk has its own
+    // Documents tab to file that scan against the PO when it arrives. Any
+    // document that IS attached is still validated and stored exactly as before.
     const incoming = Array.isArray(b.documents) ? b.documents : [];
-    if (!incoming.length) return res.status(400).json({ error: 'Attach the receipt, invoice, waybill or bill of lading — no purchase is booked without its paperwork.' });
     if (incoming.length > 6) return res.status(400).json({ error: 'Up to six documents per purchase.' });
     const docs: any[] = [];
     for (const d of incoming) {
@@ -5854,25 +8201,71 @@ app.post('/api/procurement/:id/receive', authenticate, authorize(...VENDOR_WRITE
       });
     }
 
+    // RECEIPT-NEEDS-TM: the desk's Receive stops here — the figures and the
+    // proof are filed on the PO and the Transport Manager confirms them before a
+    // single unit reaches the shelf or the books.
+    if (!req.receiptConfirmedBy) {
+      if (docs.length) {
+        await prisma.procurementDocument.createMany({
+          data: docs.map((d) => ({ ...d, procurementId: po.id, movementId: null })),
+        });
+      }
+      const held = await prisma.procurementRequest.update({
+        where: { id: po.id },
+        data: {
+          status: 'Awaiting Receipt Approval',
+          partName, vendor: vendor || po.vendor, sku, category,
+          receivedQty: qty, receivedUnitCost: unitCost,
+          receivedBy: actingUser(req), receivedAt: new Date(),
+          ...(b.note !== undefined && String(b.note).trim() ? { note: String(b.note).trim() } : {}),
+        },
+      });
+      try {
+        await notify(
+          'Procurement',
+          'Receipt to confirm',
+          partName + ' × ' + qty + ' at ₦' + Math.round(unitCost).toLocaleString() + ' each (₦' +
+            Math.round(qty * unitCost).toLocaleString() + ')' + (vendor ? ' from ' + vendor : '') +
+            ' — received by ' + actingUser(req) + ' against ' + po.linkedId +
+            '. Confirm the quantity and the price before it enters stock.',
+          'warning',
+          'Transport Manager,Platform Admin',
+          { module: 'Procurement', eventKey: 'procurement.receipt_pending', refId: po.id, refLabel: po.linkedId, actionRoles: ['Transport Manager'] },
+        );
+      } catch (_) { /* the hold stands even if the alert fails */ }
+      return res.json({ request: held, pending: true, documents: docs.length });
+    }
+
     // The shelf takes the quantity; its book price becomes the weighted average
     // of everything ever paid for it (the tank's rule), so one expensive
     // delivery cannot spike a truck's maintenance file.
     const item = await prisma.inventoryItem.findFirst({ where: { sku } });
     const existingQty = Math.max(0, item?.stock ?? 0);
-    const existingCost = item?.unitCost ?? 0;
-    const blended = existingQty + qty > 0 && unitCost > 0
-      ? (existingQty * existingCost + qty * unitCost) / (existingQty + qty)
-      : existingCost || unitCost;
+    const existingCost = Number((item as any)?.currentWac ?? 0) || Number(item?.unitCost ?? 0);
     const stock = existingQty + qty;
     const reorderLevel = item?.reorderLevel ?? Math.max(2, Math.ceil(qty / 2));
     const shelf = item
       ? await prisma.inventoryItem.update({
           where: { id: item.id },
-          data: { stock, status: inventoryStatus(stock, reorderLevel), unitCost: blended, supplier: vendor || item.supplier },
+          data: {
+            stock,
+            status: inventoryStatus(stock, reorderLevel),
+            // What this delivery actually cost is the NEXT purchase's budget.
+            ...shelfCost({
+              onShelf: existingQty,
+              wac: existingCost,
+              quantity: qty,
+              unitCost,
+              event: 'purchase',
+              lastPurchase: (item as any)?.lastPurchasePrice,
+            }),
+            supplier: vendor || item.supplier,
+          },
         })
       : await prisma.inventoryItem.create({
           data: {
-            name: partName || sku, sku, category, stock, reorderLevel, unitCost,
+            name: partName || sku, sku, category, stock, reorderLevel,
+            ...shelfCost({ onShelf: 0, wac: 0, quantity: qty, unitCost, event: 'purchase' }),
             location: 'Store', supplier: vendor, vehicleCompatibility: '',
             status: inventoryStatus(stock, reorderLevel),
           },
@@ -5880,27 +8273,32 @@ app.post('/api/procurement/:id/receive', authenticate, authorize(...VENDOR_WRITE
     const movement = await writeMovement({
       itemId: shelf.id, itemName: shelf.name, sku: shelf.sku, kind: 'Purchase',
       quantity: qty, unitCost, value: qty * unitCost, vendor,
-      reference: 'PO ' + po.linkedId, truckReg: po.truckReg || '',
+      reference: /^PO-/.test(String(po.linkedId || '')) ? String(po.linkedId) : 'PO ' + po.linkedId, truckReg: po.truckReg || '',
       note: String(b.note || '').trim() || ('Received against ' + po.linkedId),
       actedBy: actingUser(req),
     });
-    const saved = await prisma.procurementDocument.createMany({
-      data: docs.map((d) => ({ ...d, procurementId: po.id, movementId: movement?.id ?? null })),
-    });
+    const saved = docs.length
+      ? await prisma.procurementDocument.createMany({
+          data: docs.map((d) => ({ ...d, procurementId: po.id, movementId: movement?.id ?? null })),
+        })
+      : { count: 0 };
     const updated = await prisma.procurementRequest.update({
       where: { id: po.id },
       data: {
         status: 'Procured', vendor: vendor || po.vendor, itemId: shelf.id, sku, category,
-        unitPrice: unitCost, receivedAt: new Date(), receivedBy: actingUser(req),
+        unitPrice: unitCost, receivedAt: new Date(), receivedBy: req.receiptReceivedBy || actingUser(req),
         receivedQty: qty, receivedUnitCost: unitCost,
+        ...(req.receiptConfirmedBy ? { decisionNote: 'Receipt confirmed by ' + req.receiptConfirmedBy } : {}),
       },
     });
 
     // A vendor moving the price more than 15% above the line's old cost is
-    // flagged, not silently averaged away (PRD §7).
-    if (existingCost > 0 && unitCost > existingCost * 1.15) {
-      const pct = Math.round(((unitCost - existingCost) / existingCost) * 100);
-      await notify('Inventory', 'Vendor price increase', `${partName}: ${vendor || 'the vendor'} moved the unit price from ${Math.round(existingCost).toLocaleString()} to ${Math.round(unitCost).toLocaleString()} (+${pct}%).`, 'warning', 'Head of Inventory,Procurement,Transport Manager', { module: 'Inventory', eventKey: 'inventory.price_increase', refId: shelf.id, refLabel: partName, actionRoles: ['Procurement'] });
+    // flagged, not silently averaged away (PRD §7) — measured against the last
+    // price actually paid, because the blend moves with every delivery.
+    const poBaseline = Number((shelf as any).lastPurchasePrice ?? 0) || existingCost;
+    if (poBaseline > 0 && unitCost > poBaseline * 1.15) {
+      const pct = Math.round(((unitCost - poBaseline) / poBaseline) * 100);
+      await notify('Inventory', 'Vendor price increase', `${partName}: ${vendor || 'the vendor'} moved the unit price from ${Math.round(poBaseline).toLocaleString()} to ${Math.round(unitCost).toLocaleString()} (+${pct}%).`, 'warning', 'Head of Inventory,Procurement,Transport Manager', { module: 'Inventory', eventKey: 'inventory.price_increase', refId: shelf.id, refLabel: partName, actionRoles: ['Procurement'] });
     }
     // THE SHELF NOW COVERS PAUSED TICKETS (PRD §4): the moment stock lands, the
     // store floor's held handoffs resume — oldest first, and only what this
@@ -5934,6 +8332,60 @@ app.post('/api/procurement/:id/receive', authenticate, authorize(...VENDOR_WRITE
   } catch (e: any) {
     console.error('PO receive failed:', e?.message || e);
     res.status(500).json({ error: e?.message || 'Could not receive that purchase.' });
+  }
+};
+app.post('/api/procurement/:id/receive', authenticate, authorize(...VENDOR_WRITE_ROLES), express.json({ limit: '16mb' }), procurementReceive);
+
+// RECEIPT-NEEDS-TM: the Transport Manager confirms (or rejects) a held receipt.
+app.post('/api/procurement/:id/receipt-decision', authenticate, authorize('Transport Manager', 'Platform Admin'), async (req: any, res: any) => {
+  try {
+    const po = await prisma.procurementRequest.findUnique({ where: { id: req.params.id } });
+    if (!po) return res.status(404).json({ error: 'Procurement request not found' });
+    if (po.status !== 'Awaiting Receipt Approval') {
+      return res.status(409).json({ error: 'This receipt is not waiting for confirmation — it may already have been decided.' });
+    }
+    const by = actingUser(req);
+    const approve = req.body?.approve !== false;
+    if (!approve) {
+      const reason = String(req.body?.reason || '').trim();
+      if (!reason) return res.status(400).json({ error: 'Give a reason for rejecting the receipt.' });
+      const claim = await prisma.procurementRequest.updateMany({
+        where: { id: po.id, status: 'Awaiting Receipt Approval' },
+        data: {
+          status: 'Approved', receivedQty: null, receivedUnitCost: null, receivedAt: null, receivedBy: null,
+          decisionNote: 'Receipt rejected by ' + by + ': ' + reason,
+        },
+      });
+      if (claim.count === 0) return res.status(409).json({ error: 'Someone else decided this receipt first.' });
+      try {
+        await notify('Procurement', 'Receipt rejected', po.partName + ' (' + po.linkedId + ') — ' + by + ' rejected the receipt: ' + reason + '. Correct it and receive again.',
+          'warning', 'Procurement,Transport Manager', { module: 'Procurement', eventKey: 'procurement.receipt_rejected', refId: po.id, refLabel: po.linkedId, actionRoles: ['Procurement'] });
+      } catch (_) { /* best-effort */ }
+      return res.json(await prisma.procurementRequest.findUnique({ where: { id: po.id } }));
+    }
+    // Approve: claim the receipt (one decision wins), then land it through the
+    // ORIGINAL receive logic with the figures the desk filed.
+    const claim = await prisma.procurementRequest.updateMany({
+      where: { id: po.id, status: 'Awaiting Receipt Approval' },
+      data: { status: 'Approved' },
+    });
+    if (claim.count === 0) return res.status(409).json({ error: 'Someone else decided this receipt first.' });
+    req.receiptConfirmedBy = by;
+    req.receiptReceivedBy = po.receivedBy || null;
+    req.body = {
+      name: po.partName, sku: po.sku, category: po.category, vendor: po.vendor,
+      quantity: po.receivedQty, unitCost: po.receivedUnitCost, note: po.note, documents: [],
+    };
+    await procurementReceive(req, res);
+    if (res.statusCode >= 400) {
+      // Landing failed: the receipt goes back to waiting, untouched.
+      await prisma.procurementRequest.updateMany({
+        where: { id: po.id, status: 'Approved' },
+        data: { status: 'Awaiting Receipt Approval' },
+      }).catch(() => null);
+    }
+  } catch (e: any) {
+    if (!res.headersSent) res.status(500).json({ error: e?.message || 'Could not decide that receipt.' });
   }
 });
 
@@ -6000,9 +8452,17 @@ app.patch('/api/fuel/:id', authenticate, authorize('Platform Admin', 'Transport 
 app.get('/api/notifications/summary', authenticate, async (req: any, res) => {
   const rows = await prisma.notification.findMany({
     where: { AND: [await notificationScope(req), notDismissed(req)] },
-    select: { module: true, category: true, title: true, body: true, read: true, readBy: true, actionRequired: true, actionRoles: true },
+    // eventKey + refId are what openDecisionIds resolves a decision against
+    // its record — without them every row looked unresolvable.
+    select: { id: true, module: true, category: true, title: true, body: true, read: true, readBy: true, actionRequired: true, actionRoles: true, eventKey: true, refId: true, refLabel: true, createdAt: true },
   });
   const me = String(req.user?.id || '');
+  // The seat's whole family, so a badge addressed to the head of the department
+  // also counts for the department's own login (owner word, 17 Nov 2026).
+  const myRoles = seatedRoles(req);
+  // A decision seat's bell counts its own queue only (see DECISION_BELL_ROLES).
+  const decisionBell = decisionSeat(req);
+  let backlog = 0;
   const byModule: Record<
     string,
     { module: string; total: number; unread: number; action: number; actionAll: number }
@@ -6010,12 +8470,13 @@ app.get('/api/notifications/summary', authenticate, async (req: any, res) => {
   let unread = 0;
   let action = 0;
   let actionAll = 0;
+  // Resolved once, before the split: the bell AND the rail's per-department
+  // numbers must come from the same set of decisions that still stand.
+  const openDecisions = decisionBell ? await openForSeat(req, rows as any[]) : new Set<string>();
   for (const row of rows as any[]) {
     const moduleName = row.module || classifyNotification(row).module;
     const isRead = row.read || (row.readBy || []).includes(me);
-    const needsMe = (row.actionRoles || []).some((role: string) =>
-      [req.user?.role, ...(Array.isArray(req.user?.roles) ? req.user.roles : [])].includes(role),
-    );
+    const needsMe = waitsOn(row, myRoles);
     const bucket = (byModule[moduleName] = byModule[moduleName] || {
       module: moduleName,
       total: 0,
@@ -6025,20 +8486,66 @@ app.get('/api/notifications/summary', authenticate, async (req: any, res) => {
     });
     bucket.total += 1;
     if (!isRead) {
-      bucket.unread += 1;
-      unread += 1;
+      // A decision seat's number is resolved from the records below, not counted
+      // row by row — so the news rule only ever feeds a news bell.
+      if (!decisionBell && countsForBell(row, myRoles)) unread += 1;
+      backlog += 1;
     }
-    // The queue itself, not only the part of it still unread.
-    if (needsMe) actionAll += 1;
+    // A DEPARTMENT'S BADGE MEANS WORK, NOT NEWS. It used to count every unread
+    // row the scope returned, so a desk wore a dot for another department's
+    // request and Tracking carried 1,980 "unread" checkpoints. A rail number
+    // is now the queue that waits on this seat: the row names one of my roles
+    // in actionRoles. Informational rows still reach the bell and the centre,
+    // they just no longer dress a department up as busy.
     if (needsMe && !isRead) {
+      bucket.unread += 1;
       bucket.action += 1;
       bucket.actionAll += 1;
       action += 1;
+    }
+    // The queue itself, not only the part of it still unread.
+    if (needsMe) actionAll += 1;
+  }
+  // The oversight lane's badge counts DECISIONS THAT STILL STAND (see
+  // openDecisionIds), and so do the department numbers beside it (owner word,
+  // 24 Nov 2026: "the notification should be on actions the TM needs to carry
+  // out — for example Engineering has three requests that need approval").
+  // Counting unread ROWS put 9+ on Engineering for the one request still
+  // waiting, and badged departments whose work is not his at all.
+  if (decisionBell) {
+    for (const bucket of Object.values(byModule)) {
+      bucket.unread = 0;
+      bucket.action = 0;
+      bucket.actionAll = 0;
+    }
+    unread = 0;
+    action = 0;
+    actionAll = 0;
+    for (const row of rows as any[]) {
+      if (!openDecisions.has(row.id)) continue;
+      const name = row.module || classifyNotification(row).module;
+      const bucket = (byModule[name] = byModule[name] || {
+        module: name,
+        total: 0,
+        unread: 0,
+        action: 0,
+        actionAll: 0,
+      });
+      bucket.unread += 1;
+      bucket.action += 1;
+      bucket.actionAll += 1;
+      unread += 1;
+      action += 1;
+      actionAll += 1;
     }
   }
   res.json({
     total: rows.length,
     unread,
+    backlog,
+    bellWindowDays: BELL_WINDOW_DAYS,
+    // 'decisions' tells the bell it is showing a queue, not a news ticker.
+    bellMode: decisionBell ? 'decisions' : 'news',
     action,
     actionAll,
     modules: Object.values(byModule).sort((a, b) => b.unread - a.unread || a.module.localeCompare(b.module)),
@@ -6046,10 +8553,27 @@ app.get('/api/notifications/summary', authenticate, async (req: any, res) => {
 });
 
 app.get('/api/notifications/unread', authenticate, async (req: any, res) => {
-  const count = await prisma.notification.count({
-    where: { read: false, NOT: { readBy: { has: String(req.user?.id || '') } }, AND: [await notificationScope(req), notDismissed(req)] },
+  // Same rule as the summary: news or a waiting decision — not the whole
+  // history of the desk. `backlog` carries the raw number for anyone who wants
+  // to see how much older, information-only material is sitting there.
+  const myRoles = seatedRoles(req);
+  const decisionBell = decisionSeat(req);
+  const rows = await prisma.notification.findMany({
+    where: {
+      // A DECISION SEAT'S BELL IS ITS QUEUE, READ OR NOT (owner report, 25 Nov
+      // 2026). The rail's number comes from open decisions regardless of the
+      // read flag — reading an alert does not do the work — while this route
+      // used to add `read: false`, so the rail could say 5 beside a bell of 0.
+      // Both sides now answer the same question: which decisions still stand.
+      ...(decisionBell ? {} : { read: false, NOT: { readBy: { has: String(req.user?.id || '') } } }),
+      AND: [await notificationScope(req), notDismissed(req)],
+    },
+    select: { id: true, createdAt: true, actionRoles: true, eventKey: true, refId: true, refLabel: true },
   });
-  res.json({ count });
+  const count = decisionBell
+    ? (await openForSeat(req, rows)).size
+    : rows.filter((row: any) => countsForBell(row, myRoles)).length;
+  res.json({ count, backlog: rows.length, bellMode: decisionBell ? 'decisions' : 'news' });
 });
 
 // ---- LUBRICANT: inventory, restock and disbursal --------------------------
@@ -6063,8 +8587,50 @@ const LUBRICANT_WRITE_ROLES = [
   'Lubricant', 'Lubricant Manager', 'Lubricant Operations', 'Inventory',
   'Fuel Manager', 'Fleet Operations', 'Transport Manager', 'Platform Admin',
 ];
+/**
+ * WHO MAY SEE OR SET THE TANK'S MONEY (18 Nov 2026).
+ *
+ * The diesel WAC made the tank carry a price of its own. That price belongs to
+ * the Transport Manager — the seat that sets the standing rate and the only one
+ * allowed to override it at the pump. Showing the price box on the restock modal
+ * to that seat alone was PRESENTATION: a Lubricant or Fleet Operations session
+ * could still POST `unitCost` and move the blend, and the overview handed every
+ * role the blend and the tank's valuation. The rule is enforced here, once, for
+ * the write and the read — the same way the rest of the module treats a cost.
+ */
+const FUEL_COST_ROLES = ['Transport Manager', 'Platform Admin'];
+const userSeesFuelCost = (req: any): boolean =>
+  heldRoles(req).some((r) => FUEL_COST_ROLES.includes(r));
 
 /** GAS-##### / DSL-##### reference shown on the restock row. */
+/**
+ * PO-00012 — the one number the buying desk, the board, the printer and the
+ * receipt share.
+ *
+ * It used to be `PO-` + Date.now().toString(36) — two POs raised in the same
+ * millisecond wore the same number, and the string said nothing about where the
+ * buy sat in the book. Allocation is sequential and skips anything already on
+ * the board.
+ */
+async function nextPurchaseOrderNo(): Promise<string> {
+  const rows = await prisma.procurementRequest.findMany({
+    where: { linkedId: { startsWith: 'PO-' } },
+    select: { linkedId: true },
+  });
+  let highest = 0;
+  for (const row of rows) {
+    const m = /^PO-(\d+)$/.exec(String(row.linkedId || ''));
+    if (m) highest = Math.max(highest, Number(m[1]));
+  }
+  let next = highest + 1;
+  for (let attempt = 0; attempt < 100; attempt += 1) {
+    const candidate = 'PO-' + String(next).padStart(5, '0');
+    if ((await prisma.procurementRequest.count({ where: { linkedId: candidate } })) === 0) return candidate;
+    next += 1;
+  }
+  throw new Error('Could not allocate a PO number');
+}
+
 function lubricantRef(fuelType: string, seq: number) {
   return (fuelType === 'Diesel' ? 'DSL-' : 'GAS-') + String(seq).padStart(5, '0');
 }
@@ -6074,8 +8640,186 @@ async function ensureLubricantStock(fuelType: string) {
   return prisma.lubricantStock.upsert({
     where: { fuelType },
     update: {},
-    create: { fuelType, quantity: 0, minLevel: fuelType === 'Diesel' ? 2000 : 100 },
+    create: lubricantTankSeed(fuelType),
   });
+}
+
+/**
+ * A POUR'S OWN TIMESTAMP, BOUNDED (18 Nov 2026).
+ *
+ * Both pump doors take `dispensedAt` from a phone that may have been offline for
+ * hours, and both must apply one rule: a stamp more than 30 days old or more
+ * than 5 minutes ahead is a clock fault, not a memory, and the pour is priced
+ * now instead. Written once because two copies drift.
+ */
+const POUR_BACK_MS = 30 * 86_400_000;
+const POUR_AHEAD_MS = 5 * 60_000;
+function pouredAtStamp(raw: unknown, now: Date): Date {
+  const sent = raw ? new Date(String(raw)) : null;
+  if (!sent || !Number.isFinite(sent.getTime())) return now;
+  if (sent.getTime() > now.getTime() + POUR_AHEAD_MS) return now;
+  if (sent.getTime() < now.getTime() - POUR_BACK_MS) return now;
+  return sent;
+}
+
+/** The tank row a fresh install starts with: empty, at the floor's minimum. */
+const lubricantTankSeed = (fuelType: string) => ({
+  fuelType,
+  quantity: 0,
+  minLevel: fuelType === 'Diesel' ? 2000 : 100,
+});
+
+/** What the tank's one inbound rule needs to know. */
+type FuelInbound = {
+  fuelType: string;
+  quantity: number;
+  unitCost: number | null;
+  loggedBy: string;
+  reference?: string | null;
+};
+
+/**
+ * ONE INBOUND RULE FOR EVERY DOOR INTO THE TANK (18 Nov 2026).
+ *
+ * Litres reach the diesel tank two ways — the lubricant desk logs a delivery,
+ * and the Transport Manager's own restock order is received by procurement —
+ * and for a while only the first one moved the blend. The second added stock at
+ * the price the PO agreed and left `wac` exactly where it was, so the tank held
+ * litres the pump did not know the price of and every pour after it was charged
+ * a blend that had stopped being the tank's.
+ *
+ * Both doors land here now: the volume-weighted average, the state it found
+ * (volume and blend before, purchase price, blend after) on the restock row,
+ * and the tank's own `wac` moved in the same transaction as its quantity.
+ */
+async function applyFuelInbound(tx: any, input: FuelInbound) {
+  // ONE DELIVERY AT A TIME (18 Nov 2026): the lubricant desk and the procurement
+  // receipt now both land litres, and a read-then-write without the row lock let
+  // two deliveries arriving together blend from the same "before" and lose one.
+  await tx.$queryRaw`SELECT "id" FROM "LubricantStock" WHERE "fuelType" = ${input.fuelType} FOR UPDATE`;
+  const current: any = await tx.lubricantStock.upsert({
+    where: { fuelType: input.fuelType },
+    update: {},
+    create: lubricantTankSeed(input.fuelType),
+  });
+  const beforeQty = Number(current.quantity ?? 0);
+  const beforeWac = Number(current.wac ?? 0);
+  const afterQty = beforeQty + input.quantity;
+  // A TANK HAS A PHYSICAL SIZE (18 Nov 2026). 33,000 litres cannot go into
+  // 31,784: the difference ends up on the ground at ₦1,750 a litre. Capacity 0
+  // means "not set", so no delivery is refused by a number nobody entered.
+  const capacity = Number(current.capacity ?? 0) || 0;
+  if (capacity > 0 && afterQty > capacity) {
+    throw new Error(
+      'FUEL_CAPACITY: the ' + input.fuelType + ' tank holds ' + capacity.toLocaleString() +
+      ' — ' + beforeQty.toLocaleString() + ' in it plus ' + input.quantity.toLocaleString() +
+      ' would overflow by ' + (afterQty - capacity).toLocaleString() + '.',
+    );
+  }
+  const newWac =
+    input.unitCost && input.unitCost > 0 && afterQty > 0
+      ? roundMoney((beforeQty * beforeWac + input.quantity * input.unitCost) / afterQty)
+      : beforeWac;
+  const count = await tx.lubricantRestock.count();
+  const row = await tx.lubricantRestock.create({
+    data: {
+      reference: input.reference || lubricantRef(input.fuelType, count + 1),
+      fuelType: input.fuelType,
+      quantity: input.quantity,
+      loggedBy: input.loggedBy,
+      unitCost: input.unitCost && input.unitCost > 0 ? input.unitCost : null,
+      previousQuantity: beforeQty,
+      previousWac: beforeWac,
+      newWac,
+    },
+  });
+  /*
+   * THE OWNER'S DIESEL RULE, IN ONE LINE (20 Nov 2026):
+   *
+   *   10,000 L left at ₦1,700 + 30,000 L bought at ₦1,800
+   *     = (₦17,000,000 + ₦54,000,000) / 40,000 L = ₦1,775 per litre
+   *
+   * That blend — never the newest delivery's price — is what every pour after
+   * it is charged, on direct and indirect cost alike. The delivery is recorded
+   * in the price-change history because it moves that number.
+   */
+  if (Number(input.unitCost ?? 0) > 0) {
+    await recordFuelPriceChange(tx, {
+      fuelType: input.fuelType,
+      pricePerLitre: newWac,
+      previousPrice: beforeWac,
+      changedBy: input.loggedBy,
+      source: 'delivery',
+      reference: row.reference,
+    });
+  }
+  const stock = await tx.lubricantStock.update({
+    where: { fuelType: input.fuelType },
+    data: {
+      quantity: afterQty,
+      wac: newWac,
+      // Provenance: a blend computed from at least one real priced delivery is
+      // no longer the estimate the backfill seeded.
+      ...(Number(input.unitCost ?? 0) > 0 ? { wacSource: 'delivery' } : {}),
+    },
+  });
+  return { row, stock, previousWac: beforeWac, newWac };
+}
+
+/**
+ * THE BLEND MOVING IS A FLEET-WIDE PRICE CHANGE (18 Nov 2026).
+ *
+ * A tanker at a much higher price re-prices every pour that follows it, quietly,
+ * in a number nobody watches daily. The delivery that did it says so the day it
+ * happens — with the volume, the purchase price and the blend before/after, so
+ * the Transport Manager can decide whether the standing rate still makes sense.
+ */
+const BLEND_ALERT_PCT = 5;
+async function fuelInbound(input: FuelInbound) {
+  const result = await prisma.$transaction((tx) => applyFuelInbound(tx, input));
+  // Unpriced litres move the volume but never the blend, and a tank with no
+  // blend yet has no "before" to compare with: neither is news.
+  // THE STANDING PRICE IS WHAT THE DESK QUOTES (18 Nov 2026). The blend is a
+  // cost; the Transport Manager's price list is what a release estimate, a
+  // partner slip and a walk-in bill read out. When a delivery walks the cost
+  // away from it, every one of those documents is wrong until the price is set.
+  try {
+    const standing = Number((await lubricantPrices())[input.fuelType] ?? 0) || 0;
+    if (standing > 0 && result.newWac > 0) {
+      const gap = ((result.newWac - standing) / standing) * 100;
+      if (Math.abs(gap) >= BLEND_ALERT_PCT) {
+        await notify(
+          'Lubricant',
+          input.fuelType + ' price list is ' + Math.abs(Math.round(gap)) + '% off the blend',
+          'The tank now blends at ₦' + Math.round(result.newWac).toLocaleString() + '/' +
+            lubricantUnit(input.fuelType) + ' while the standing price is ₦' +
+            Math.round(standing).toLocaleString() + ' — every quote, release estimate and ' +
+            'partner bill still uses the standing price.',
+          'warning',
+          'Transport Manager,Platform Admin',
+          { module: 'Fuel & Lubricant', eventKey: 'fuel.price_gap' },
+        );
+      }
+    }
+  } catch (_) { /* a notification must never fail the delivery */ }
+  if (!input.unitCost || result.previousWac <= 0) return result;
+  const pct = ((result.newWac - result.previousWac) / result.previousWac) * 100;
+  if (Math.abs(pct) < BLEND_ALERT_PCT) return result;
+  const unit = lubricantUnit(input.fuelType);
+  try {
+    await notify(
+      'Lubricant',
+      input.fuelType + ' blend moved ' + (pct > 0 ? '+' : '') + pct.toFixed(1) + '%',
+      input.quantity.toLocaleString() + ' ' + unit + ' at ₦' + Math.round(input.unitCost).toLocaleString() +
+        '/' + unit + ' moved the blended cost from ₦' + Math.round(result.previousWac).toLocaleString() +
+        ' to ₦' + Math.round(result.newWac).toLocaleString() +
+        ' — every pour from now is charged the new blend.',
+      'warning',
+      'Transport Manager,Platform Admin',
+      { module: 'Fuel & Lubricant', eventKey: 'fuel.blend_moved' },
+    );
+  } catch (_) { /* a notification must never fail the delivery */ }
+  return result;
 }
 
 /** Unit caption the department reads: litres for diesel, KG for gas. */
@@ -6091,10 +8835,82 @@ async function lubricantPrices() {
   return out;
 }
 
+/** Money to two decimals — a blend is an average, not a floating-point spill. */
+const roundMoney = (n: number) => Math.round(n * 100) / 100;
+
+/**
+ * THE TANK'S BLENDED PRICE PER LITRE (Weighted Average Cost, 18 Nov 2026).
+ *
+ * Diesel is bought in tankers at whatever the day costs and poured into a tank
+ * that still holds the last delivery, so there is no single "the price" — the
+ * litre that leaves the pump is a mixture. `LubricantStock.wac` holds the
+ * volume-weighted average of everything that went in:
+ *
+ *   new_wac = (volume × wac + added × price) / (volume + added)
+ *
+ * The FuelPrice row stays the Transport Manager's STANDING rate and is only the
+ * fallback for a tank that has never carried a priced delivery.
+ */
+async function wacAt(fuelType: string, when: Date): Promise<number> {
+  // The blend in force at a moment is the one the last delivery before it left
+  // behind — this is what prices an offline pour at the rate that was live when
+  // the attendant actually fuelled the truck.
+  const row: any = await prisma.lubricantRestock.findFirst({
+    where: { fuelType, createdAt: { lte: when } },
+    orderBy: { createdAt: 'desc' },
+  });
+  const stamped = Number(row?.newWac ?? 0);
+  if (stamped > 0) return stamped;
+  const stock: any = await prisma.lubricantStock.findUnique({ where: { fuelType } });
+  const live = Number(stock?.wac ?? 0);
+  if (live > 0) return live;
+  const prices = await lubricantPrices();
+  return Number(prices[fuelType] ?? 0);
+}
+
+/**
+ * EVERY PRICE THE TANK HAS WORN (20 Nov 2026).
+ *
+ * The price list only ever held the CURRENT number, so "what was diesel on the
+ * 3rd, and who moved it?" had no answer anywhere in the system. Each change is
+ * now its own row: the price-list edit the Transport Manager makes, and the
+ * blend a delivery moves when it lands. The Fuel Pricing screen reads this as
+ * its price-change history, and nothing rewrites it afterwards.
+ */
+async function recordFuelPriceChange(
+  db: any,
+  input: {
+    fuelType: string;
+    pricePerLitre: number;
+    previousPrice: number;
+    changedBy: string;
+    source: 'price-list' | 'delivery';
+    reference?: string | null;
+    at?: Date;
+  },
+) {
+  const next = roundMoney(Number(input.pricePerLitre) || 0);
+  const before = roundMoney(Number(input.previousPrice) || 0);
+  // A price that did not move is not a change; a price of zero is not a price.
+  if (!(next > 0)) return null;
+  if (Math.abs(next - before) < 0.005) return null;
+  return db.fuelPriceHistory.create({
+    data: {
+      fuelType: input.fuelType,
+      pricePerLitre: next,
+      previousPrice: before,
+      changedBy: input.changedBy || 'System',
+      source: input.source,
+      reference: input.reference ?? null,
+      ...(input.at ? { createdAt: input.at } : {}),
+    },
+  });
+}
+
 // The lifecycle gate every lubricant screen and route now shares with the
 // UI: the Transport Manager's final approval IS the release, so 'released'
 // is a status, not a litres figure somebody recorded beside the trip.
-const LUBRICANT_RELEASED_STATUSES = ['Scheduled', 'Loaded', 'En Route', 'Offloading', 'Returning', 'Delayed', 'Completed'];
+const LUBRICANT_RELEASED_STATUSES = ['Scheduled', 'Loaded', 'En Route', 'Offloading', 'Returning', 'Delayed', 'Completed', 'Returned to Customer', 'Returned to Fleet Ops'];
 function lubricantGate(status: unknown) {
   return LUBRICANT_RELEASED_STATUSES.includes(String(status ?? '').trim()) ? 'released' : 'waiting';
 }
@@ -6225,32 +9041,76 @@ async function lubricantTripVehicles(trips: any[]) {
 app.get('/api/lubricant/overview', authenticate, async (_req: any, res) => {
   try {
     const stocks = await Promise.all(LUBRICANT_TYPES.map(ensureLubricantStock));
-    const [prices, restockCount, disbursals, pending] = await Promise.all([
+    const [prices, restockCount, disbursals, pending, draws] = await Promise.all([
       lubricantPrices(),
       prisma.lubricantRestock.count(),
       prisma.lubricantDisbursal.findMany({ orderBy: { createdAt: 'desc' } }),
       lubricantPending(),
+      // THE DESK'S OWN POURS (owner word, 17 Nov 2026). The tank is drawn from
+      // two doors: the department logging a pour against a dispatch, and the
+      // fuel desk dispensing a raised draw. This screen counted only the first,
+      // so its "today" sat lower than the dashboard's for the same diesel. Both
+      // doors are counted here now, which is what the dashboard already does.
+      prisma.fuelRequest.findMany({
+        where: { status: 'Dispensed' },
+        select: { fuelType: true, quantity: true, amount: true, dispensedAt: true },
+      }),
     ]);
-    const startOfDay = new Date();
-    startOfDay.setHours(0, 0, 0, 0);
-    const today = disbursals.filter((d) => new Date(d.createdAt) >= startOfDay);
+    const now = new Date();
+    const today = disbursals.filter((d) => isLagosToday(d.createdAt, now));
+    const drawsToday = draws.filter((d) => isLagosToday(d.dispensedAt, now));
     const dayLitres: Record<string, number> = { Diesel: 0, Gas: 0 };
     let dayAmount = 0;
-    for (const d of today) {
-      dayLitres[d.fuelType] = (dayLitres[d.fuelType] || 0) + d.quantity;
-      dayAmount += d.amount;
-    }
+    // Only the two fuels the tanks hold: a stray type must not mint a third key
+    // the client does not know how to render.
+    const addPour = (fuelType: string, quantity: number, amount: number) => {
+      if (!LUBRICANT_TYPES.includes(fuelType)) return;
+      dayLitres[fuelType] += quantity;
+      dayAmount += amount;
+    };
+    for (const d of today) addPour(d.fuelType, d.quantity, d.amount);
+    for (const d of drawsToday) addPour(d.fuelType, Number(d.quantity ?? 0), Number(d.amount ?? 0));
     res.json({
-      stocks: stocks.map((s) => ({ ...s, unit: lubricantUnit(s.fuelType), low: s.quantity < s.minLevel })),
+      // A tank carries its own blended price now, and what is IN it is worth
+      // volume × that price — the figure the Transport Manager reads as the
+      // value of the stock he is holding (18 Nov 2026).
+      stocks: stocks.map((s: any) => {
+        const wac = Number(s.wac ?? prices[s.fuelType] ?? 0);
+        const tank: any = {
+          ...s,
+          unit: lubricantUnit(s.fuelType),
+          low: s.quantity < s.minLevel,
+        };
+        // The blend and what the tank is worth stay with the seat that owns the
+        // money. `prices` still travels: it is the standing rate the dispatch
+        // screen gates a pour on, not the tank's cost. Note the spread above
+        // carries the row's own `wac`, so it has to be removed explicitly.
+        if (userSeesFuelCost(_req)) {
+          tank.wac = wac;
+          tank.valuation = roundMoney(Number(s.quantity ?? 0) * wac);
+        } else {
+          delete tank.wac;
+        }
+        return tank;
+      }),
       prices,
       counts: { restock: restockCount, disbursal: disbursals.length, requests: pending.length },
-      daily: { litres: dayLitres, amount: dayAmount, trucks: new Set(today.map((d) => d.tripId)).size },
+      daily: {
+        litres: dayLitres,
+        amount: dayAmount,
+        trucks: new Set(today.map((d) => d.tripId)).size,
+        draws: drawsToday.length,
+      },
       totals: {
         litres: LUBRICANT_TYPES.reduce((acc, t) => {
-          acc[t] = disbursals.filter((d) => d.fuelType === t).reduce((s, d) => s + d.quantity, 0);
+          acc[t] =
+            disbursals.filter((d) => d.fuelType === t).reduce((s, d) => s + d.quantity, 0) +
+            draws.filter((d) => d.fuelType === t).reduce((s, d) => s + Number(d.quantity ?? 0), 0);
           return acc;
         }, {} as Record<string, number>),
-        amount: disbursals.reduce((s, d) => s + d.amount, 0),
+        amount:
+          disbursals.reduce((s, d) => s + d.amount, 0) +
+          draws.reduce((s, d) => s + Number(d.amount ?? 0), 0),
       },
     });
   } catch (e: any) {
@@ -6262,6 +9122,14 @@ app.get('/api/lubricant/overview', authenticate, async (_req: any, res) => {
 app.get('/api/lubricant/restocks', authenticate, async (_req: any, res) => {
   try {
     const rows = await prisma.lubricantRestock.findMany({ orderBy: { createdAt: 'desc' } });
+    // A restock row carries the purchase price and both sides of the blend. A
+    // cost-blind seat reads the delivery; the money columns stay behind.
+    if (!userSeesFuelCost(_req)) {
+      return res.json(rows.map((r: any) => {
+        const { unitCost, previousWac, newWac, ...visible } = r;
+        return visible;
+      }));
+    }
     res.json(rows);
   } catch (e: any) {
     res.status(500).json({ error: e.message });
@@ -6275,28 +9143,72 @@ app.post('/api/lubricant/restocks', authenticate, authorize(...LUBRICANT_WRITE_R
   // restock is stamped with the name on the token, never a name somebody typed
   // into a form (the modal no longer even asks).
   const loggedBy = actingUser(req);
+  /*
+   * THE PRICE IS THE TRANSPORT MANAGER'S — a rule, not a hidden field.
+   *
+   * The restock modal only renders the price box for that seat, which stops an
+   * honest click and nothing else: any Lubricant, Inventory or Fleet Operations
+   * session could POST `unitCost` straight at this route and move the tank's
+   * blend. Checked before the litres are validated, so the answer is about the
+   * desk and not about the form, and in the same words the pump uses.
+   */
+  const priceSent =
+    req.body?.unitCost !== undefined &&
+    req.body?.unitCost !== null &&
+    String(req.body.unitCost).trim() !== '';
+  if (priceSent && !userSeesFuelCost(req)) {
+    return res.status(403).json({
+      error: "The price per litre is the Transport Manager's — the desk logs litres, not money.",
+    });
+  }
   if (!LUBRICANT_TYPES.includes(fuelType)) return res.status(400).json({ error: 'fuelType must be Diesel or Gas' });
   if (!Number.isFinite(quantity) || quantity <= 0) return res.status(400).json({ error: 'quantity must be a positive number' });
-    const unitCost = Number(req.body?.unitCost);
-    const restockCost = Number.isFinite(unitCost) && unitCost > 0 ? unitCost : null;
+  const unitCost = Number(req.body?.unitCost);
+  const restockCost = Number.isFinite(unitCost) && unitCost > 0 ? unitCost : null;
+  // FUEL-PRICE-REQUIRED: a delivery without its price would enter the tank at
+  // the old blend and the weighted-average cost would never move.
+  if (!restockCost) {
+    return userSeesFuelCost(req)
+      ? res.status(400).json({ error: 'Enter the price per ' + (fuelType === 'Gas' ? 'KG' : 'litre') + ' this delivery was bought at — the tank\'s blended cost depends on it.' })
+      : res.status(403).json({ error: 'Deliveries are logged with their price — ask the Transport Manager or Procurement to log this one.' });
+  }
   try {
-    const count = await prisma.lubricantRestock.count();
-    const row = await prisma.lubricantRestock.create({
-      data: { reference: lubricantRef(fuelType, count + 1), fuelType, quantity, loggedBy, unitCost: restockCost },
-    });
-    const stock = await prisma.lubricantStock.update({
-      where: { fuelType },
-      data: { quantity: { increment: quantity } },
+    /*
+     * THE BLEND IS RECALCULATED HERE, INSIDE ONE TRANSACTION (18 Nov 2026).
+     *
+     * The new tanker mixes with what the tank still holds, so the price per
+     * litre is the volume-weighted average — never the last delivery's price
+     * written over the old one. Every restock also records the state it found
+     * (volume and blend before, the purchase price, the blend after), which is
+     * the audit trail the Transport Manager reconciles against.
+     */
+    // The desk's delivery lands through the ONE inbound rule — the same blend,
+    // the same audit columns and the same alert the procurement receipt gets.
+    const { row, stock } = await fuelInbound({
+      fuelType,
+      quantity,
+      unitCost: restockCost,
+      loggedBy,
     });
     try {
       await notify('Lubricant', fuelType + ' Restocked',
         '+' + quantity.toLocaleString() + ' ' + lubricantUnit(fuelType) + ' logged by ' + loggedBy +
-        ' — available now ' + stock.quantity.toLocaleString() + ' ' + lubricantUnit(fuelType) + '.',
+        ' — available now ' + stock.quantity.toLocaleString() + ' ' + lubricantUnit(fuelType) +
+        (restockCost ? ' at ₦' + Math.round(restockCost).toLocaleString() + '/L — blended tank price now ₦' + Number((stock as any).wac ?? 0).toLocaleString() + '/L.' : '.'),
         'success', 'Lubricant,Lubricant Manager,Fleet Operations,Transport Manager',
         { module: 'Fuel & Lubricant', eventKey: 'fuel.restocked' });
     } catch (_) { /* notification must never fail the restock */ }
-    res.status(201).json({ ...row, stock: { ...stock, unit: lubricantUnit(fuelType) } });
+    // The blend leaves with the desk's own payload only for the seat that owns
+    // the money; everyone else gets the tank's new level, not its price.
+    const stockPayload: any = { ...stock, unit: lubricantUnit(fuelType) };
+    if (!userSeesFuelCost(req)) delete stockPayload.wac;
+    res.status(201).json({ ...row, stock: stockPayload });
   } catch (e: any) {
+    // A delivery that would overflow the tank is refused with the number that
+    // would have been lost, not a 500.
+    if (String(e?.message || '').startsWith('FUEL_CAPACITY:')) {
+      return res.status(409).json({ error: String(e.message).replace('FUEL_CAPACITY:', '').trim() });
+    }
     res.status(500).json({ error: e.message });
   }
 });
@@ -6307,14 +9219,23 @@ app.get('/api/lubricant/requests', authenticate, async (_req: any, res) => {
     const pending = await lubricantPending();
     const vehicles = await lubricantTripVehicles(pending.map((p) => p.trip));
     const prices = await lubricantPrices();
+    // What the pour WILL be charged is the tank's blend, not the standing rate
+    // (18 Nov 2026) — the estimate beside a release must be the price the pump
+    // will actually stamp onto the row.
+    const stocks = await Promise.all(LUBRICANT_TYPES.map(ensureLubricantStock));
+    const wacOf = (fuelType: string) => {
+      const s: any = stocks.find((row: any) => row.fuelType === fuelType);
+      const blended = Number(s?.wac ?? 0);
+      return blended > 0 ? roundMoney(blended) : prices[fuelType] || 0;
+    };
     res.json(pending.map(({ trip, request }) => ({
       ...trip,
       ...vehicles[trip.id],
       request,
       approval: tripLubricantApproval(trip.directCosts),
       approvedByFleetOps: !!(trip.directCosts as any)?.lubricantApprovedLitres,
-      unitPrice: prices[request.fuelType] || 0,
-      estimatedAmount: (prices[request.fuelType] || 0) * request.quantity,
+      unitPrice: wacOf(request.fuelType),
+      estimatedAmount: wacOf(request.fuelType) * request.quantity,
     })));
   } catch (e: any) {
     res.status(500).json({ error: e.message });
@@ -6413,22 +9334,78 @@ app.post('/api/lubricant/disbursals', authenticate, authorize(...LUBRICANT_WRITE
           ' of ' + fuelType + ' is in the tank — restock before dispensing ' + quantity.toLocaleString() + '.',
       });
     }
+    /*
+     * AN OFFLINE POUR IS PRICED AT THE BLEND IT POURED INTO (18 Nov 2026).
+     *
+     * The app writes the pour on the yard and syncs hours later; by then a
+     * tanker may have landed and moved the blend. `dispensedAt` — the moment on
+     * the phone — picks the blend the tank carried then, through the same
+     * wacAt() the fuel-request door uses. Without it (or with an implausible
+     * stamp: more than 30 days back, more than 5 minutes ahead) the pour is
+     * priced now, which is what the desk meant by logging it now.
+     */
+    const nowAt = new Date();
+    const pouredAt = pouredAtStamp(req.body?.dispensedAt, nowAt);
+    const offNow = nowAt.getTime() - pouredAt.getTime() > 60_000;
     const prices = await lubricantPrices();
-    const unitPrice = prices[fuelType] || 0;
+    // A DISPATCH POUR IS PRICED FROM THE TANK, not from the standing rate
+    // (18 Nov 2026): the fuel in the tank is a blend of deliveries bought at
+    // different prices, so what leaves it costs the blend. Snapshotted onto the
+    // row below — a later delivery never re-prices this pour.
+    // THE BLEND, NOT THE LAST DELIVERY (owner's diesel rule, 20 Nov 2026): a
+    // litre leaving the tank costs the weighted average of everything in it.
+    const tankWac = offNow ? await wacAt(fuelType, pouredAt) : Number((stock as any).wac ?? 0);
+    const unitPrice = tankWac > 0 ? roundMoney(tankWac) : prices[fuelType] || 0;
     if (unitPrice <= 0) {
       return res.status(409).json({ error: 'The Transport Manager has not set the ' + fuelType + ' price per litre yet — the cost cannot be computed.' });
     }
+    /*
+     * THE LEDGER ROW IS APPROVED WHEN IT IS WRITTEN (17 Nov 2026).
+     *
+     * Disbursals used to land as `Pending` and wait for the Transport Manager's
+     * endorsement screen. That screen is gone, so every fresh pour sat Pending
+     * for ever — a queue nothing could clear, and a ledger that read "not yet
+     * approved" about litres already in a tank. The pour is the record: the
+     * desk has dispensed, priced from the TM's own price and capped by his
+     * release, so the row is created Approved with no reviewer stamp (no
+     * separate endorsement happened). A mistake is still flaggable afterwards
+     * through PATCH /api/lubricant/disbursals/:id.
+     */
     const row = await prisma.lubricantDisbursal.create({
       data: {
         tripId, fuelType, quantity, dispensedBy,
-        unitPrice, amount: Math.round(quantity * unitPrice * 100) / 100,
+        unitPrice,
+        // DISBURSAL-NO-UNITCOST: no such column — the price is unitPrice.
+        amount: Math.round(quantity * unitPrice * 100) / 100,
         destination: trip.dropoff || null,
+        status: 'Approved',
+        reviewedBy: null,
+        reviewedAt: null,
+        // The pour sits in the ledger at the hour it happened, not the hour the
+        // phone found signal — the wall's day and month depend on it.
+        createdAt: pouredAt,
       } as any,
     });
-    const after = await prisma.lubricantStock.update({
-      where: { fuelType },
+    // ONE POUR AT A TIME (18 Nov 2026): the check above reads the tank, and two
+    // attendants — or one phone that came back from the dead with an offline
+    // pour — both passed it and both decremented, so the tank went negative with
+    // the money already charged to two trucks. The decrement now demands the
+    // quantity it is taking, and the record is withdrawn if it lost the race.
+    const taken = await prisma.lubricantStock.updateMany({
+      where: { fuelType, quantity: { gte: quantity } },
       data: { quantity: { decrement: quantity } },
     });
+    if (taken.count === 0) {
+      await prisma.lubricantDisbursal.delete({ where: { id: row.id } }).catch(() => {});
+      const left = await ensureLubricantStock(fuelType);
+      return res.status(409).json({
+        error:
+          'Another draw took the last of the ' + fuelType + ' while this one was being written — ' +
+          Math.round(Number(left.quantity ?? 0)).toLocaleString() + ' ' + lubricantUnit(fuelType) +
+          ' left in the tank, ' + quantity.toLocaleString() + ' asked for.',
+      });
+    }
+    const after = await ensureLubricantStock(fuelType);
     try {
       await notify('Lubricant', 'Successful ' + fuelType.toLowerCase() + ' disbursal',
         quantity.toLocaleString() + ' ' + lubricantUnit(fuelType) + ' • ' + dispatchRef(tripId) +
@@ -6443,6 +9420,9 @@ app.post('/api/lubricant/disbursals', authenticate, authorize(...LUBRICANT_WRITE
           {
             module: 'Fuel & Lubricant',
             eventKey: 'fuel.low_stock',
+            // The tank itself, so the alert is resolved against the record
+            // rather than counted as a queue (owner report, 25 Nov 2026).
+            refId: String(after.id),
             refLabel: fuelType,
             // Buying more is the Transport Manager's decision.
             actionRoles: ['Transport Manager'],
@@ -6463,12 +9443,14 @@ app.post('/api/lubricant/disbursals', authenticate, authorize(...LUBRICANT_WRITE
  * true the moment it opens — including for the alerts the department never
  * received because nobody had wired them.
  */
-// ---- Lubricant review: the TM endorses what the department logged ------
+// ---- Lubricant review: flagging a pour that is wrong --------------------
 app.patch('/api/lubricant/disbursals/:id', authenticate, authorize('Transport Manager', 'Platform Admin'), async (req: any, res) => {
   const status = String(req.body?.status || '').trim();
   const note = String(req.body?.note || '').trim();
-  if (!['Pending', 'Approved', 'Declined'].includes(status)) {
-    return res.status(400).json({ error: 'status must be Pending, Approved or Declined' });
+  // Approved when written (see the POST above), so there is no Pending state to
+  // move to any more: this is the error path only — flag a pour, unflag it.
+  if (!['Approved', 'Declined'].includes(status)) {
+    return res.status(400).json({ error: 'status must be Approved or Declined' });
   }
   try {
     const row = await prisma.lubricantDisbursal.findUnique({ where: { id: req.params.id } });
@@ -6482,21 +9464,15 @@ app.patch('/api/lubricant/disbursals/:id', authenticate, authorize('Transport Ma
       const unit = lubricantUnit(row.fuelType);
       const what = row.quantity.toLocaleString() + ' ' + unit + ' for ' + dispatchRef(row.tripId);
       await notify('Lubricant',
-        status === 'Approved'
-          ? 'Disbursal endorsed'
-          : status === 'Declined'
-            ? 'Disbursal flagged'
-            : 'Disbursal reopened',
-        status === 'Approved'
-          ? what + ' endorsed by ' + reviewedBy + '.'
-          : status === 'Declined'
-            ? what + ' was flagged by ' + reviewedBy + (note ? ' — ' + note : '') + '.'
-            : 'The review of ' + what + ' was reopened.',
+        status === 'Declined' ? 'Disbursal flagged' : 'Disbursal flag lifted',
+        what + (status === 'Declined'
+          ? ' was flagged by ' + reviewedBy + (note ? ' — ' + note : '') + '.'
+          : ' stands — the flag was lifted by ' + reviewedBy + '.'),
         status === 'Declined' ? 'warning' : 'success',
         'Lubricant,Lubricant Manager,Fleet Operations,Transport Manager',
         {
           module: 'Fuel & Lubricant',
-          eventKey: status === 'Approved' ? 'fuel.disbursal_endorsed' : status === 'Declined' ? 'fuel.disbursal_flagged' : 'fuel.disbursal_reopened',
+          eventKey: status === 'Declined' ? 'fuel.disbursal_flagged' : 'fuel.disbursal_cleared',
           refId: row.id,
           refLabel: dispatchRef(row.tripId),
         });
@@ -6753,11 +9729,24 @@ app.put('/api/fuel-prices', authenticate, authorize('Transport Manager', 'Platfo
   if (!['Diesel', 'Gas'].includes(t)) return res.status(400).json({ error: 'fuelType must be Diesel or Gas' });
   if (!Number.isFinite(p) || p <= 0) return res.status(400).json({ error: 'pricePerLitre must be a positive number' });
   try {
+    const before = await prisma.fuelPrice.findUnique({ where: { fuelType: t } });
+    const by = req.user.name || req.user.email;
     const row = await prisma.fuelPrice.upsert({
       where: { fuelType: t },
-      update: { pricePerLitre: p, updatedBy: req.user.name || req.user.email },
-      create: { fuelType: t, pricePerLitre: p, updatedBy: req.user.name || req.user.email },
+      update: { pricePerLitre: p, updatedBy: by },
+      create: { fuelType: t, pricePerLitre: p, updatedBy: by },
     });
+    // THE OLD NUMBER IS KEPT (20 Nov 2026): "who moved diesel, and from what?"
+    // is now answerable on the Fuel Pricing screen instead of from memory.
+    try {
+      await recordFuelPriceChange(prisma, {
+        fuelType: t,
+        pricePerLitre: p,
+        previousPrice: Number(before?.pricePerLitre ?? 0),
+        changedBy: by,
+        source: 'price-list',
+      });
+    } catch (_) { /* a history row must never fail the price change itself */ }
     try {
       await notify('Operations', 'Fuel Price Updated',
         `${t} price is now ₦${p.toLocaleString()} per litre (set by ${req.user.name || 'Transport Manager'}).`,
@@ -6765,6 +9754,34 @@ app.put('/api/fuel-prices', authenticate, authorize('Transport Manager', 'Platfo
         { module: 'Fuel & Lubricant', eventKey: 'fuel.price_updated', refLabel: t });
     } catch (_) {}
     res.json(row);
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+/*
+ * THE FUEL PRICING PAGE'S TWO HISTORY PANELS (20 Nov 2026).
+ *
+ *   GET /api/fuel-prices/history  — every price change, newest first: the
+ *                                   Transport Manager's edits AND the blend a
+ *                                   delivery moved, so the sheet explains
+ *                                   itself without a second screen.
+ *   GET /api/fuel-tank/layers     — the priced deliveries still in each tank,
+ *                                   oldest first, plus the tank summary the
+ *                                   cards print (on hand, blend, layered value).
+ * Both are money screens, so only the seats that own the price may read them.
+ */
+app.get('/api/fuel-prices/history', authenticate, authorize('Transport Manager', 'Platform Admin'), async (req: any, res) => {
+  try {
+    const fuelType = String(req.query?.fuelType || '').trim();
+    const requested = Number(req.query?.limit);
+    const take = Number.isFinite(requested) && requested > 0 ? Math.min(500, Math.floor(requested)) : 200;
+    const rows = await prisma.fuelPriceHistory.findMany({
+      where: fuelType && LUBRICANT_TYPES.includes(fuelType) ? { fuelType } : {},
+      orderBy: { createdAt: 'desc' },
+      take,
+    });
+    res.json(rows);
   } catch (e: any) {
     res.status(500).json({ error: e.message });
   }
@@ -6787,9 +9804,15 @@ app.put('/api/fuel-prices', authenticate, authorize('Transport Manager', 'Platfo
  * Transport Manager's own price per litre — no dispatcher types a cost.
  */
 const FUEL_REQUEST_SOURCES = ['Walk-In Sale', 'Internal Use'];
+// EVERY SPELLING THE FLEET OPS DESK SIGNS IN WITH (17 Nov 2026).
+// The request screen has always let the fleet-ops *field* seats raise a draw,
+// but this list only named 'Fleet Operations' — so the field seat filled the
+// form, pressed Raise, and the API answered 403 "Forbidden: Insufficient
+// privileges": a department that looks able to ask for diesel and cannot.
 const FUEL_REQUEST_DESK_ROLES = [
   'Lubricant', 'Lubricant Manager', 'Lubricant Operations', 'Fuel Manager',
-  'Fuel Management', 'Fleet Operations', 'Transport Manager', 'Platform Admin',
+  'Fuel Management', 'Fleet Operations', 'Fleet Ops', 'Fleet Field Ops',
+  'Fleet Field Operations', 'Transport Manager', 'Platform Admin',
 ];
 
 /** FQ-00012 — the reference the slip, the desk screen and the ledger share. */
@@ -6804,10 +9827,34 @@ function normaliseFuelSource(value: any) {
   return 'Internal Use';
 }
 
+/**
+ * THE HIGHEST NUMBER EVER ISSUED — not the number of rows (18 Nov 2026).
+ *
+ * The sequence used to be `count() + 1`, and a count is not a sequence: delete
+ * any draw and the counter walks BACKWARDS, so a number already printed on a
+ * slip, carried by a notification and open on a colleague's screen is handed to
+ * a brand-new draw. Two different draws then answer to one reference. The
+ * highest reference on file only ever moves forward.
+ */
+async function highestFuelRequestSeq(): Promise<number> {
+  const rows = await prisma.fuelRequest.findMany({
+    where: { reference: { startsWith: 'FQ-' } },
+    select: { reference: true },
+  });
+  let highest = 0;
+  for (const row of rows) {
+    const seq = Number(String(row.reference || '').slice(3));
+    if (Number.isInteger(seq) && seq > highest) highest = seq;
+  }
+  return highest;
+}
+
 /** Allocate the next FQ reference without ever handing out the same one twice. */
 async function createFuelRequestRow(data: any) {
-  for (let attempt = 0; attempt < 5; attempt += 1) {
-    const seq = (await prisma.fuelRequest.count()) + 1 + attempt;
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    // Re-read on every attempt: a concurrent raise that wins this number pushes
+    // this one to the next free slot instead of duplicating it.
+    const seq = (await highestFuelRequestSeq()) + 1;
     try {
       return await prisma.fuelRequest.create({ data: { ...data, reference: fuelRequestRef(seq) } });
     } catch (e: any) {
@@ -6819,11 +9866,84 @@ async function createFuelRequestRow(data: any) {
 
 /** May this caller work the desk's queue (authorize / decline / dispense)? */
 function mayWorkFuelDesk(req: any) {
-  const held: string[] = Array.isArray(req.user?.roles) ? req.user.roles : [String(req.user?.role || '')];
+  // heldRoles() keeps the single `role` even when the token carries no array —
+  // the same empty-roles trap the notification bell fell into.
+  const held: string[] = heldRoles(req);
   return FUEL_REQUEST_DESK_ROLES.some((r) => held.includes(r));
 }
 
 const isFuelPartner = (req: any) => String(req.user?.role || '') === 'Customer Portals (External)';
+
+/**
+ * WHICH OF THESE DRAWS CAME FROM A PARTNER'S OWN PORTAL ACCOUNT?
+ *
+ * A partner's diesel is filed as `source = 'Internal Use'` on purpose — it is a
+ * draw on the yard's tank, never a walk-in sale. But `source` was then used as
+ * THE HOE TEST ("an internal draw is Engineering's first"), so a CLIENT's
+ * request was filed with the Head of Engineering instead of the Transport
+ * Manager: the desk listed it as "Awaiting HOE validation" with no button, the
+ * TM never received it, and the owner was told the request had gone nowhere.
+ *
+ * The raiser's ROLE is the honest test, and the API already uses it when it
+ * authorises (PARTNER-FUEL-SKIPS-HOE). One query for the whole queue, so the
+ * desk screen never fans out per row.
+ */
+/**
+ * WHICH OF THESE DRAWS CAME FROM THE STORE'S OWN SEAT?
+ *
+ * The store's diesel is the one internal draw that passes the Head of
+ * Engineering before the Transport Manager (owner word, 24 Nov 2026).
+ * Operations, the workshop, the gate and a driver go straight to the TM, so the
+ * raiser's ROLE — never `source`, which is 'Internal Use' for all of them — is
+ * the honest test. One query for the whole queue.
+ */
+async function storeFuelRaisers(rows: any[]): Promise<Set<string>> {
+  const ids = Array.from(new Set(
+    rows.map((r) => r?.requestedById).filter(Boolean).map((id) => String(id)),
+  ));
+  if (!ids.length) return new Set();
+  const users = await prisma.user.findMany({
+    where: { id: { in: ids } },
+    select: { id: true, role: true, roles: true },
+  });
+  return new Set(
+    users
+      .filter((u: any) =>
+        [u.role, ...String(u.roles || '').split(',')]
+          .map((r: string) => r.trim())
+          .some((r: string) => STORE_FUEL_SEATS.includes(r)),
+      )
+      .map((u: any) => String(u.id)),
+  );
+}
+
+async function partnerFuelRaisers(rows: any[]): Promise<Set<string>> {
+  const ids = Array.from(new Set(
+    rows.map((r) => r?.requestedById).filter(Boolean).map((id) => String(id)),
+  ));
+  if (!ids.length) return new Set();
+  const users = await prisma.user.findMany({
+    where: {
+      id: { in: ids },
+      OR: [
+        { role: 'Customer Portals (External)' },
+        { roles: { contains: 'Customer Portals (External)' } },
+      ],
+    },
+    select: { id: true },
+  });
+  return new Set(users.map((u: any) => String(u.id)));
+}
+
+/** May this caller AUTHORISE a tank draw? The TM's word is the gate. */
+const FUEL_AUTHORISER_ROLES = ['Transport Manager', 'Platform Admin'];
+function mayAuthoriseFuel(req: any) {
+  // heldRoles(), like every other seat test: a token without a `roles` array
+  // still carries the single role, and reading only the array let the authoriser
+  // fail his own gate.
+  const held: string[] = heldRoles(req);
+  return FUEL_AUTHORISER_ROLES.some((r) => held.includes(r));
+}
 
 /**
  * Raise a fuel request.
@@ -6832,28 +9952,103 @@ const isFuelPartner = (req: any) => String(req.user?.role || '') === 'Customer P
  * in — all of them raise it the same way, and the request is immediately the
  * Lubricant desk's work.
  */
-app.post('/api/fuel-requests', authenticate, authorize(...FUEL_REQUEST_DESK_ROLES), async (req: any, res) => {
-  if (isFuelPartner(req)) {
-    return res.status(403).json({ error: 'Partner accounts cannot open a tank draw — raise it with the fuel desk.' });
+// THE STORE RAISES ITS OWN DIESEL AND OILS (owner word, 14 Nov 2026). Only
+// this door opens to them: authorising (TM) and dispensing (the desk) stay on
+// FUEL_REQUEST_DESK_ROLES through mayWorkFuelDesk.
+const STORE_FUEL_ASK_ROLES = ['Parts & Store', 'Parts and Store', 'Inventory'];
+/**
+ * THE ONLY SEATS WHOSE DIESEL PASSES ENGINEERING (owner word, 24 Nov 2026).
+ *
+ * "It is only store request that goes to head of engineering for approval.
+ * Diesel request from operations department should go directly to TM." The
+ * store's own draw is the shop floor's ask about what it burns; a draw raised
+ * by Fleet Operations, the workshop, the gate or a driver is operations work
+ * and goes straight to the man who authorises the tank.
+ */
+const STORE_FUEL_SEATS = ['Parts & Store', 'Parts and Store', 'Inventory', 'Head of Inventory', 'Store Floor Attendant'];
+app.post('/api/fuel-requests', authenticate, authorize(...FUEL_REQUEST_DESK_ROLES, ...STORE_FUEL_ASK_ROLES, 'Customer Portals (External)'), async (req: any, res) => {
+  // A PARTNER RAISES ITS OWN DIESEL (owner word, 14 Nov 2026). This used to be a
+  // 403 — "raise it with the fuel desk" — which put a phone call between the
+  // buyer and his own litres. It now rides the chain everything else rides:
+  // partner asks, the Transport Manager authorises, the diesel desk dispenses.
+  const partnerAsking = isFuelPartner(req);
+  if (partnerAsking && String(req.body?.fuelType || 'Diesel') !== 'Diesel') {
+    return res.status(403).json({ error: 'Partners can request diesel here; ask the desk for gas and oils.' });
   }
   const asked = String(req.body?.fuelType || 'Diesel');
   const fuelType = LUBRICANT_TYPES.includes(asked) ? asked : 'Diesel';
   const quantity = Number(req.body?.quantity);
   const requestedBy = String(req.body?.requestedBy || req.user?.name || '').trim();
-  const source = normaliseFuelSource(req.body?.source);
+  // A partner's draw is an internal draw on the yard: never a walk-in sale.
+  const source = partnerAsking ? 'Internal Use' : normaliseFuelSource(req.body?.source);
   const typedFor = String(req.body?.requestedFor || '').trim();
   // File the row under the EXACT spelling the partner's own portal reads. A typed
   // variant ("silver steel", "SilverSteel") would sit outside the partner's queue
   // forever, because that queue matches the company name literally. This is the
   // same canonicalisation dispatch already uses for onBehalfOfPartner.
-  const requestedFor = typedFor
-    ? await canonicalPartnerCompany(typedFor).catch(() => typedFor)
+  // A partner's draw is FOR their own company, whatever they typed: the row
+  // has to land in their own queue and in the TM's under one spelling.
+  const partnerCompany = partnerAsking
+    ? await partnerCompanyForUser(req.user.id, req.user.email, req.user.role)
     : null;
+  const requestedFor = partnerAsking
+    ? partnerCompany || requestedBy
+    : typedFor
+      ? await canonicalPartnerCompany(typedFor).catch(() => typedFor)
+      : null;
   if (!Number.isFinite(quantity) || quantity <= 0) {
     return res.status(400).json({ error: 'quantity is what is asked for — it must be a positive number of litres' });
   }
   if (!requestedBy) {
     return res.status(400).json({ error: 'requestedBy is who is asking: the buyer on the slip, the mechanic, or the department' });
+  }
+  /**
+   * WHICH TRUCK IS THIS DIESEL FOR? (owner word, 17 Nov 2026.)
+   *
+   * The head desk picks a truck (its cap number / registration); the draw then
+   * carries that head AND the dispatch the head is on right now, so the litres
+   * can land on the haul they were actually burned by. A draw that names no
+   * truck stays a yard draw, exactly as before.
+   */
+  let headId: string | null = null;
+  let headReg: string | null = String(req.body?.plateNumber || '').trim() || null;
+  let tiedTripId: string | null = null;
+  try {
+    const typedHeadId = String(req.body?.headId || '').trim();
+    const truck: any = typedHeadId
+      ? await prisma.truck.findUnique({ where: { id: typedHeadId }, select: { id: true, cabId: true, registration: true } })
+      : headReg
+        ? await prisma.truck.findFirst({
+            where: { OR: [{ registration: headReg }, { cabId: headReg }] },
+            select: { id: true, cabId: true, registration: true },
+          })
+        : null;
+    if (truck) {
+      headId = truck.id;
+      headReg = truck.registration || truck.cabId || headReg;
+    }
+    if (headId || headReg) {
+      // A dispatch's truckReg is written as "PLATE / TAIL" (BNG751ZF / B004), so
+      // the head is matched BY CONTAINMENT — an exact compare found nothing and
+      // the draw would have hung off the yard instead of the haul.
+      const plates = [headReg, truck?.cabId, truck?.registration]
+        .filter(Boolean)
+        .map((p: any) => String(p).split('/')[0].trim())
+        .filter(Boolean) as string[];
+      const live: any = plates.length
+        ? await prisma.trip.findFirst({
+            where: {
+              status: { in: ['Scheduled', 'Loaded', 'En Route', 'Offloading', 'Returning', 'Delayed'] },
+              OR: plates.map((p) => ({ truckReg: { contains: p, mode: 'insensitive' } })),
+            },
+            orderBy: { createdAt: 'desc' },
+            select: { id: true },
+          })
+        : null;
+      tiedTripId = live?.id ?? null;
+    }
+  } catch {
+    /* a draw without a truck is still a draw */
   }
   try {
     const row = await createFuelRequestRow({
@@ -6866,28 +10061,90 @@ app.post('/api/fuel-requests', authenticate, authorize(...FUEL_REQUEST_DESK_ROLE
       requestedFor,
       purpose: String(req.body?.purpose || '').trim() || null,
       buyerPhone: String(req.body?.buyerPhone || '').trim() || null,
-      plateNumber: String(req.body?.plateNumber || '').trim() || null,
+      plateNumber: headReg,
+      headId,
+      tripId: tiedTripId,
       note: String(req.body?.note || '').trim() || null,
-      status: 'Requested',
+      // HIS OWN DRAW IS ALREADY HIS WORD. Without this the Transport Manager
+      // raised a draw, the desk printed "Not yet approved" and the pump refused
+      // the litres — the one man who authorises everyone unable to authorise
+      // himself (owner word, 14 Nov 2026).
+      status: mayAuthoriseFuel(req) ? 'Authorized' : 'Requested',
+      authorizedBy: mayAuthoriseFuel(req) ? String(req.user?.name || requestedBy) : null,
+      authorizedAt: mayAuthoriseFuel(req) ? new Date() : null,
       targetType: String(req.body?.targetType || '').trim() || null,
     });
+    // ENGINEERING FIRST, THE DESK SECOND (owner word, 17 Nov 2026). A store's
+    // internal draw used to ring the fuel desk and the Transport Manager the
+    // moment it was raised — so it landed in their queue looking like their
+    // work while the Head of Engineering had not seen it. An internal draw says
+    // nothing to either until Engineering has cleared it: the HOE notice below
+    // is the only alert the raise sends, and the desk and the TM hear about it
+    // from the HOE approval notice, which is the first moment it is theirs.
+    // ONLY THE STORE'S DIESEL PASSES ENGINEERING (owner word, 24 Nov 2026): a
+    // draw raised by Operations, the workshop, the gate or a driver is the
+    // Transport Manager's decision and never sits with the Head of Engineering.
+    const storeAsking = heldRoles(req).some((r) => STORE_FUEL_SEATS.includes(r));
+    const awaitsEngineering =
+      storeAsking && source === 'Internal Use' && String(row.status) === 'Requested' && !partnerAsking;
     try {
       const unit = lubricantUnit(row.fuelType);
       const who = source === 'Walk-In Sale'
         ? row.requestedBy + ' is at the desk to buy'
         : row.requestedBy + ' raised an internal draw' + (requestedFor ? ' for ' + requestedFor : '');
-      await notify('Lubricant', 'New ' + row.fuelType + ' request — ' + row.quantity.toLocaleString() + ' ' + unit,
-        row.reference + ' • ' + who + ': ' + row.quantity.toLocaleString() + ' ' + unit + ' of ' + row.fuelType +
-        (row.purpose ? ' • ' + row.purpose : '') + '. The diesel desk dispenses it.',
-        'warning', 'Lubricant,Lubricant Manager,Fuel Manager,Fleet Operations,Transport Manager',
-        {
-          module: 'Fuel & Lubricant',
-          eventKey: 'fuel.request_raised',
-          refId: row.id,
-          refLabel: row.reference,
-          actionRoles: ['Lubricant', 'Lubricant Manager', 'Fuel Manager'],
-        });
+      if (!awaitsEngineering) {
+        await notify('Lubricant', 'New ' + row.fuelType + ' request — ' + row.quantity.toLocaleString() + ' ' + unit,
+          row.reference + ' • ' + who + ': ' + row.quantity.toLocaleString() + ' ' + unit + ' of ' + row.fuelType +
+          (row.purpose ? ' • ' + row.purpose : '') + '. The diesel desk dispenses it.',
+          'warning', 'Lubricant,Lubricant Manager,Fuel Manager,Fleet Operations,Transport Manager',
+          {
+            module: 'Fuel & Lubricant',
+            eventKey: 'fuel.request_raised',
+            refId: row.id,
+            refLabel: row.reference,
+            actionRoles: ['Lubricant', 'Lubricant Manager', 'Fuel Manager'],
+          });
+        // THE ONE DECISION IS THE TRANSPORT MANAGER'S (owner word, 24 Nov 2026).
+        // An operations draw no longer detours through Engineering, so nobody
+        // else is being asked: the bell must say this draw waits on HIM, not
+        // file it as news the desk will handle.
+        if (String(row.status) === 'Requested') {
+          await notify('Fuel & Lubricant', 'Diesel request needs your authorisation',
+            row.reference + ' • ' + row.quantity.toLocaleString() + ' ' + unit + ' of ' + row.fuelType +
+              (requestedFor ? ' for ' + requestedFor : '') + ' — raised by ' + row.requestedBy +
+              (row.purpose ? ' • ' + row.purpose : '') + '. Authorise it and the desk pours.',
+            'warning', 'Transport Manager,Platform Admin',
+            {
+              module: 'Fuel & Lubricant',
+              eventKey: 'fuel.tm_authorisation',
+              refId: row.id,
+              refLabel: row.reference,
+              actionRoles: ['Transport Manager'],
+            });
+        }
+      }
     } catch (_) { /* the request stands even if the alert fails */ }
+    // …and the department hears about it now (the same condition, once).
+    if (awaitsEngineering) {
+      try {
+        await notify(
+          'Engineering',
+          'Fuel draw raised — HOE review needed',
+          row.reference + ' • ' + row.quantity.toLocaleString() + ' ' + lubricantUnit(row.fuelType) + ' of ' + row.fuelType +
+            (requestedFor ? ' for ' + requestedFor : '') + ' — raised by ' + row.requestedBy +
+            '. Review it so the Transport Manager can authorise the draw.',
+          'warning',
+          // THE TM HEARS IT WHEN ENGINEERING CLEARS IT (owner word, 17 Nov 2026:
+          // "Diesel and Lubricant requested by the store … is going directly
+          // TM"). He was copied on the raise as news, which read on his bell as
+          // work that had reached him before the Head of Engineering. The draw
+          // is the department's until it is validated.
+          'Head of Engineering,Engineering Manager,Platform Admin',
+          { module: 'Engineering', eventKey: 'fuel.hoe_review_needed', refId: row.id, refLabel: row.reference,
+            actionRoles: ['Head of Engineering', 'Engineering Manager'] },
+        );
+      } catch (_) { /* the draw stands even if the alert fails */ }
+    }
     res.status(201).json({ ...row, unit: lubricantUnit(row.fuelType) });
   } catch (e: any) {
     res.status(500).json({ error: e.message });
@@ -6931,12 +10188,39 @@ app.get('/api/fuel-requests', authenticate, async (req: any, res) => {
       if (r.source === 'Walk-In Sale') counts.walkIn += 1;
       else counts.internal += 1;
     }
+    // THE TRANSPORT MANAGER'S EYES. A draw on his board has been shown to him,
+    // so it is seen — and a partner's edit window closes at that moment, not
+    // only when he presses a button. His own "mine" list is not a sighting.
+    if (mayAuthoriseFuel(req) && String(req.query?.mine || '') !== '1') {
+      const fresh = rows.filter((r: any) => r.status === 'Requested' && !(r as any).seenAt).map((r: any) => r.id);
+      if (fresh.length) {
+        const at = new Date();
+        const by = req.user?.name || req.user?.email || 'Transport Manager';
+        await prisma.fuelRequest.updateMany({
+          where: { id: { in: fresh } },
+          data: { seenBy: by, seenAt: at } as any,
+        });
+        for (const r of rows as any[]) {
+          if (fresh.includes(r.id)) { r.seenBy = by; r.seenAt = at; }
+        }
+      }
+    }
+    const labelled = await withTruckLabels(rows, 'plateNumber');
+    // Every screen asks the row itself whether a PARTNER raised it — the
+    // `source` field cannot answer that (see partnerFuelRaisers).
+    const partnerRaisers = await partnerFuelRaisers(rows as any[]);
+    // The store's draw is the only one Engineering reviews (see storeFuelRaisers);
+    // every row carries which queue it is on, so no screen re-derives the rule.
+    const storeRaisers = await storeFuelRaisers(rows as any[]);
     res.json({
-      requests: rows.map((r) => ({
+      requests: labelled.map((r) => ({
         ...r,
         unit: lubricantUnit(r.fuelType),
         unitPrice: r.unitPrice || prices[r.fuelType] || 0,
         estimatedAmount: r.amount || Math.round((prices[r.fuelType] || 0) * r.quantity * 100) / 100,
+        raisedByPartner: Boolean(r.requestedById) && partnerRaisers.has(String(r.requestedById)),
+        awaitingEngineering:
+          r.source === 'Internal Use' && Boolean(r.requestedById) && storeRaisers.has(String(r.requestedById)),
       })),
       counts,
       tanks: tanks.map((s) => ({ ...s, unit: lubricantUnit(s.fuelType), low: s.quantity < s.minLevel })),
@@ -6957,32 +10241,72 @@ app.get('/api/fuel-requests/desk', authenticate, async (req: any, res) => {
     return res.status(403).json({ error: 'The fuel desk is a yard screen.' });
   }
   try {
-    const [waiting, cleared, dispensed, prices, tanks] = await Promise.all([
+    const [requested, cleared, awaitingTm, dispensed, prices, tanks] = await Promise.all([
       prisma.fuelRequest.findMany({ where: { status: 'Requested' }, orderBy: { createdAt: 'asc' } }),
       prisma.fuelRequest.findMany({ where: { status: 'Authorized' }, orderBy: { createdAt: 'asc' } }),
+      // VALIDATED BY ENGINEERING, WAITING ON THE TM. These rows used to sit in
+      // no list at all: not `waiting` (the desk cannot authorize an unchecked
+      // draw), not `cleared` (nothing is cleared to pour yet), so the draw the
+      // bell told him to decide was invisible on both screens.
+      prisma.fuelRequest.findMany({ where: { status: 'HOE Approved' }, orderBy: { createdAt: 'asc' } }),
       prisma.fuelRequest.findMany({ where: { status: 'Dispensed' }, orderBy: { dispensedAt: 'desc' }, take: 50 }),
       lubricantPrices(),
       Promise.all(LUBRICANT_TYPES.map(ensureLubricantStock)),
     ]);
-    const startOfDay = new Date();
-    startOfDay.setHours(0, 0, 0, 0);
-    const today = dispensed.filter((r) => r.dispensedAt && new Date(r.dispensedAt) >= startOfDay);
+    // AN INTERNAL DRAW IS ENGINEERING'S UNTIL THE HOE CLEARS IT (owner word,
+    // 17 Nov 2026). The store's diesel showed up in the desk's waiting queue the
+    // second it was raised, so it read as the Transport Manager's work before the
+    // Head of Engineering had opened it. Those rows now sit in their own list,
+    // named for where they are, and are not counted as the desk's queue.
+    // A PARTNER'S DRAW IS NOT ENGINEERING'S (see partnerFuelRaisers): the owner's
+    // rule is that a client's diesel goes straight to the Transport Manager. It
+    // was filed here as "Still with the Head of Engineering" — unactionable, and
+    // invisible to the man who has to authorise it.
+    const partnerRaisers = await partnerFuelRaisers(requested);
+    const isPartnerDraw = (r: any) => Boolean(r.requestedById) && partnerRaisers.has(String(r.requestedById));
+    // ONLY THE STORE'S OWN DRAW WAITS ON ENGINEERING (owner word, 24 Nov 2026).
+    // "Every internal draw" parked Operations' diesel with the Head of
+    // Engineering and hid it from the man who authorises the tank.
+    const storeRaisers = await storeFuelRaisers(requested);
+    const isStoreDraw = (r: any) =>
+      r.source === 'Internal Use' && Boolean(r.requestedById) && storeRaisers.has(String(r.requestedById));
+    const waiting = requested.filter((r) => !isStoreDraw(r));
+    const withEngineering = requested.filter((r) => isStoreDraw(r));
+    const today = dispensed.filter((r) => isLagosToday(r.dispensedAt));
+    const labels = new Map(
+      (await withTruckLabels([...waiting, ...withEngineering, ...awaitingTm, ...cleared, ...today, ...dispensed], 'plateNumber')).map(
+        (row: any) => [row.id, row],
+      ),
+    );
     const decorate = (r: any) => ({
       ...r,
+      capNumber: (labels.get(r.id) as any)?.capNumber ?? null,
+      truckLabel: (labels.get(r.id) as any)?.truckLabel ?? r.plateNumber ?? null,
       unit: lubricantUnit(r.fuelType),
       unitPrice: r.unitPrice || prices[r.fuelType] || 0,
+      raisedByPartner: isPartnerDraw(r),
+      // Which queue a Requested draw is actually sitting on.
+      awaitingEngineering: isStoreDraw(r),
     });
     res.json({
       desk: 'Lubricant',
       waiting: waiting.map(decorate),
+      /** Requested internal draws still with the Head of Engineering. */
+      withEngineering: withEngineering.map(decorate),
+      /** Engineering has cleared these — the Transport Manager authorises next. */
+      awaitingTm: awaitingTm.map(decorate),
       cleared: cleared.map(decorate),
       today: today.map(decorate),
       recent: dispensed.map(decorate),
       counts: {
         waiting: waiting.length,
+        withEngineering: withEngineering.length,
+        awaitingTm: awaitingTm.length,
         cleared: cleared.length,
         dispensedToday: today.length,
-        litresToday: today.reduce((s, r) => s + r.quantity, 0),
+        // Litres are litres: gas rides in KG, so it cannot be added to a diesel
+        // volume. Money still covers both fuels.
+        litresToday: today.filter((r) => r.fuelType === 'Diesel').reduce((s, r) => s + r.quantity, 0),
         salesToday: today.reduce((s, r) => s + r.amount, 0),
         unpaid: dispensed.filter((r) => r.paymentStatus === 'Unpaid').length,
       },
@@ -6995,12 +10319,115 @@ app.get('/api/fuel-requests/desk', authenticate, async (req: any, res) => {
   }
 });
 
+/** The Transport Manager has now looked at this draw — stamp it once. */
+app.post('/api/fuel-requests/:id/seen', authenticate, async (req: any, res) => {
+  if (!mayAuthoriseFuel(req)) {
+    return res.status(403).json({ error: 'Only the Transport Manager marks a draw seen.' });
+  }
+  try {
+    const row = await prisma.fuelRequest.findUnique({ where: { id: req.params.id } });
+    if (!row) return res.status(404).json({ error: 'Fuel request not found' });
+    if ((row as any).seenAt) return res.json({ ...row, unit: lubricantUnit(row.fuelType) });
+    const updated = await prisma.fuelRequest.update({
+      where: { id: row.id },
+      data: { seenBy: req.user?.name || req.user?.email || 'Transport Manager', seenAt: new Date() } as any,
+    });
+    res.json({ ...updated, unit: lubricantUnit(updated.fuelType) });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+/**
+ * WITHDRAW A DRAW (19 Nov 2026).
+ *
+ * The page has always offered "Remove request" — its menu hides the item once
+ * the draw is dispensed — but the live API never carried the DELETE route, so
+ * every removal came back "API Error: 404" and the row stayed on the queue.
+ * This is the route it was calling.
+ *
+ * Who may withdraw: the desks that work the queue (the Transport Manager, the
+ * fuel desk, Fleet Operations, Platform Admin) and the person who raised the
+ * slip. A partner withdraws its own company's draw only while it is still
+ * Requested and unseen — the same window their correction has.
+ *
+ * A DISPENSED draw is history: its litres already left the tank, so it is
+ * corrected on the record, never deleted.
+ */
+app.delete('/api/fuel-requests/:id', authenticate, async (req: any, res) => {
+  try {
+    const row = await prisma.fuelRequest.findUnique({ where: { id: req.params.id } });
+    if (!row) return res.status(404).json({ error: 'Fuel request not found' });
+    const email = String(req.user?.email || '').toLowerCase();
+    const raisedByCaller =
+      (!!row.requestedById && row.requestedById === req.user?.id) ||
+      (!!row.requestedByEmail && String(row.requestedByEmail).toLowerCase() === email);
+    if (isFuelPartner(req)) {
+      const own = await partnerCompanyForUser(req.user.id, req.user.email, req.user.role);
+      const sameCompany =
+        !!own && String(row.requestedFor || '').trim().toLowerCase() === own.trim().toLowerCase();
+      if (!sameCompany) {
+        return res.status(403).json({ error: "That draw is not your company's." });
+      }
+      if (String(row.status) !== 'Requested') {
+        return res.status(409).json({
+          error: 'The Transport Manager has already ' + (row.status === 'Declined' ? 'declined' : 'cleared') +
+            ' this draw — it can no longer be withdrawn. Ask the desk to correct it.',
+        });
+      }
+      /*
+       * A SEEN DRAW IS STILL THE PARTNER'S OWN (owner word, 20 Nov 2026: "Partner
+       * should be able to delete request for diesel").
+       *
+       * `seenAt` is stamped the moment the Transport Manager OPENED his desk —
+       * it records that the row crossed his screen, not that he decided
+       * anything. Blocking withdrawal on it meant every partner draw became
+       * undeletable within seconds of being raised: the partner mistyped the
+       * litres, tried to take it back, and was told the manager had "seen" it.
+       * The decision is the status, and that is still guarded below.
+       */
+    } else if (!mayWorkFuelDesk(req) && !raisedByCaller) {
+      return res.status(403).json({
+        error: 'Only the fuel desk, Fleet Operations, the Transport Manager, or the person who raised it can withdraw a tank draw.',
+      });
+    }
+    if (row.status === 'Dispensed') {
+      return res.status(409).json({
+        error: row.reference + ' was already dispensed (' + row.quantity.toLocaleString() + ' ' +
+          lubricantUnit(row.fuelType) + ') — the litres have left the tank, so the record is corrected, not deleted.',
+      });
+    }
+    await prisma.fuelRequest.delete({ where: { id: row.id } });
+    // The queue must hear it: a withdrawn draw is work that no longer exists.
+    try {
+      const withdrew = String(row.requestedFor || '').trim();
+      await notify(
+        'Lubricant',
+        'Diesel draw withdrawn — ' + row.reference,
+        (withdrew ? withdrew + ' took back ' : 'Withdrawn: ') + row.quantity.toLocaleString() + ' ' +
+          lubricantUnit(row.fuelType) + ' of ' + row.fuelType +
+          ' raised by ' + row.requestedBy + '. Nothing is left to authorise or dispense.',
+        'info',
+        'Lubricant,Lubricant Manager,Fuel Manager,Fleet Operations,Transport Manager',
+        { module: 'Fuel & Lubricant', eventKey: 'fuel.request_withdrawn', refId: row.id, refLabel: row.reference },
+      );
+    } catch (_) { /* the withdrawal stands even if the alert fails */ }
+    res.json({ success: true, reference: row.reference });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
 /**
  * The desk's decision on a request: Authorize it (cleared to draw), push it
  * back to Requested, or Decline it with the reason on the row.
  */
 app.patch('/api/fuel-requests/:id', authenticate, async (req: any, res) => {
-  if (!mayWorkFuelDesk(req)) {
+  // THE PARTNER'S OWN HAND — for a moment only. A partner may correct a draw it
+  // raised while the Transport Manager has not looked at it; once he has seen or
+  // decided it, the row is his, not the raiser's.
+  const partnerEditing = isFuelPartner(req);
+  if (!mayWorkFuelDesk(req) && !partnerEditing) {
     return res.status(403).json({ error: 'Only the fuel desk, Fleet Operations or the Transport Manager decide on a tank draw.' });
   }
   // Status is optional now: the same endpoint also carries the raiser's
@@ -7016,13 +10443,54 @@ app.patch('/api/fuel-requests/:id', authenticate, async (req: any, res) => {
   // walk-in sale, which never needs HOE review).
   if (hasStatus && wanted === 'Authorized') {
     const current = await prisma.fuelRequest.findUnique({ where: { id: req.params.id } });
-    if (current && current.source === 'Internal Use' && (current as any).targetType && !['HOE Approved', 'Authorized'].includes(current.status)) {
-      return res.status(400).json({ error: 'This engineering draw needs HOE review before the Transport Manager authorises it.' });
+    // ONLY THE STORE'S OWN DRAW PASSES ENGINEERING (owner word, 24 Nov 2026:
+    // "It is only store request that goes to head of engineering for approval.
+    // Diesel request from operations department should go directly to TM.").
+    //
+    // This gate used to test `source === 'Internal Use'`, which is every internal
+    // draw alike — so Operations' diesel (FQ-00228 for Saba Steel) was refused
+    // here with "needs the Head of Engineering's review" even though the board
+    // showed it as the Transport Manager's to clear, and the HOE had no queue for
+    // it either. The raiser's SEAT is the honest test, the same one the queue
+    // uses (storeFuelRaisers); Operations, the workshop, the gate, a driver and a
+    // partner's own request all authorise straight from the TM's desk.
+    const raisedByPartner = current ? (await partnerFuelRaisers([current])).has(String((current as any).requestedById || '')) : false;
+    const raisedByStore = current ? (await storeFuelRaisers([current])).has(String((current as any).requestedById || '')) : false;
+    if (
+      current &&
+      current.source === 'Internal Use' &&
+      raisedByStore &&
+      !raisedByPartner &&
+      !['HOE Approved', 'Authorized'].includes(current.status)
+    ) {
+      return res.status(400).json({ error: "The store's draw needs the Head of Engineering's review before the Transport Manager authorises it." });
     }
   }
   try {
     const row = await prisma.fuelRequest.findUnique({ where: { id: req.params.id } });
     if (!row) return res.status(404).json({ error: 'Fuel request not found' });
+    if (partnerEditing) {
+      const own = await partnerCompanyForUser(req.user.id, req.user.email, req.user.role);
+      if (!own || String(row.requestedFor || '').trim().toLowerCase() !== own.trim().toLowerCase()) {
+        return res.status(403).json({ error: "That draw is not your company's." });
+      }
+      if (String(row.status) !== 'Requested') {
+        return res.status(409).json({
+          error: 'The Transport Manager has already ' + (row.status === 'Declined' ? 'declined' : 'cleared') +
+            ' this draw — it can no longer be edited. Raise a new one if the litres are wrong.',
+        });
+      }
+      if ((row as any).seenAt) {
+        return res.status(409).json({
+          error: 'The Transport Manager has seen this draw — it can no longer be edited. Raise a new one if the litres are wrong.',
+        });
+      }
+      if (hasStatus || req.body?.requestedFor !== undefined || req.body?.paymentStatus !== undefined || req.body?.paymentRef !== undefined) {
+        return res.status(403).json({
+          error: "A partner corrects the litres, the purpose, the plate or the note — the decision is the Transport Manager's.",
+        });
+      }
+    }
     const wantsFields =
       req.body?.quantity !== undefined ||
       req.body?.fuelType !== undefined ||
@@ -7040,8 +10508,15 @@ app.patch('/api/fuel-requests/:id', authenticate, async (req: any, res) => {
       });
     }
     const by = req.user?.name || req.user?.email || 'Fuel desk';
-    const reason = String(req.body?.reason || '').trim();
     const data: any = {};
+    // Deciding it is seeing it: the partner's edit window shuts here too.
+    // `data` must exist before this: declared below, this block threw
+    // before initialization and blocked every authorisation.
+    if (hasStatus && !(row as any).seenAt) {
+      data.seenBy = by;
+      data.seenAt = new Date();
+    }
+    const reason = String(req.body?.reason || '').trim();
     if (hasStatus) data.status = wanted;
     if (hasStatus && wanted === 'Authorized') {
       data.authorizedBy = by;
@@ -7120,9 +10595,10 @@ app.patch('/api/fuel-requests/:id', authenticate, async (req: any, res) => {
 /**
  * Dispense against a request: the ONE write that moves the tank.
  *
- * The price per litre is the Transport Manager's, read here and snapshotted
- * onto the row (a later price change never re-prices what was already sold),
- * and the litres leave the tank in the same call. A walk-in desk often clears
+ * The applied price per litre is the TANK'S BLEND — read here, snapshotted
+ * onto the row and not open to a typed override (18 Nov 2026), so a later
+ * delivery never re-prices what was already sold — and the litres leave the
+ * tank in the same call. A walk-in desk often clears
  * and dispenses in one breath, so dispensing a Requested row authorizes it on
  * the way through — stamped, not skipped.
  */
@@ -7132,23 +10608,69 @@ app.patch('/api/fuel-requests/:id', authenticate, async (req: any, res) => {
  * Walk-in sales skip this desk — only engineering draws (targetType set) pass
  * through HOE review.
  */
-app.post('/api/fuel-requests/:id/hoe-review', authenticate, authorize(...HOE_REVIEW_ROLES), async (req: any, res) => {
+app.post('/api/fuel-requests/:id/hoe-review', authenticate, authorize(...HOE_DECIDER_ROLES), async (req: any, res) => {
   const approve = req.body?.approve !== false;
   const reason = String(req.body?.reason || '').trim();
   try {
     const row = await prisma.fuelRequest.findUnique({ where: { id: req.params.id } });
     if (!row) return res.status(404).json({ error: 'Fuel request not found' });
-    if (!isEngineeringReviewer(req.user)) return res.status(403).json({ error: 'Only the Engineering Manager may review requests here.' });
-  if (row.status !== 'Requested') return res.status(400).json({ error: 'This request has already been reviewed.' });
+    /*
+     * A PARTNER'S DIESEL NEVER PASSES THIS DESK (owner word, 20 Nov 2026).
+     *
+     * The screen stopped routing a client's draw to Engineering, but this route
+     * still accepted it: any Head of Engineering could approve — or DECLINE — a
+     * partner's own diesel, and a decline here kills the draw. The raiser's role
+     * is the test, exactly as PARTNER-FUEL-SKIPS-HOE uses it, so the two doors
+     * agree about which draws are Engineering's.
+     */
+    const raiserRole = row.requestedById
+      ? (await prisma.user.findUnique({ where: { id: String(row.requestedById) }, select: { role: true } }))?.role
+      : null;
+    if (raiserRole === 'Customer Portals (External)') {
+      return res.status(403).json({
+        error:
+          row.reference +
+          ' was raised by a partner — it goes straight to the Transport Manager, and this desk has nothing to decide on it.',
+      });
+    }
+    // ONLY THE STORE'S DRAW IS ENGINEERING'S (owner word, 24 Nov 2026). The
+    // raise already routes Operations, the workshop, the gate and a driver
+    // straight to the Transport Manager; this door now agrees with it, so no
+    // Head of Engineering can hold or decline a draw that was never his.
+    if (!(await storeFuelRaisers([row])).has(String((row as any).requestedById || ''))) {
+      return res.status(403).json({
+        error:
+          row.reference +
+          ' came from Operations — it goes straight to the Transport Manager, and this desk has nothing to decide on it.',
+      });
+    }
+    if (row.status !== 'Requested') {
+      const who = row.reviewedBy || (row as any).declinedBy || null;
+      return res.status(409).json({
+        error: who
+          ? 'Already ' + (row.status === 'Declined' ? 'declined' : 'approved') + ' by ' + who + hoeWhen(row.reviewedAt || (row as any).declinedAt) + ' — nothing more to do here.'
+          : 'This request has already been reviewed.',
+        reviewedBy: who,
+      });
+    }
     if (!approve && !reason) return res.status(400).json({ error: 'A reason is required to decline the request.' });
     const by = actingUser(req);
-    const updated = await prisma.fuelRequest.update({
-      where: { id: row.id },
+    const claim = await prisma.fuelRequest.updateMany({
+      where: { id: row.id, status: 'Requested' },
       data: approve
         ? { status: 'HOE Approved', reviewedBy: by, reviewedAt: new Date() }
         : { status: 'Declined', declinedBy: by, declinedAt: new Date(), declineReason: reason },
     });
-    await notify('Lubricant', approve ? 'Lubricant draw validated — TM authorisation needed' : 'Lubricant draw declined by HOE', `${row.reference} • ${row.quantity.toLocaleString()} L of ${row.fuelType} for ${(row as any).targetType || 'engineering use'} — ${approve ? 'validated by ' + by + ', awaiting the Transfer Manager.' : 'declined: ' + reason}`, approve ? 'info' : 'warning', 'Transport Manager,Lubricant,Head of Engineering,Engineering Manager,Engineering,Platform Admin', { module: 'Fuel & Lubricant', eventKey: approve ? 'fuel.hoe_approved' : 'fuel.hoe_declined', refId: row.id, refLabel: row.reference, actionRoles: approve ? ['Transport Manager'] : ['Engineering', 'Head of Engineering', 'Engineering Manager'] });
+    const updated: any = await prisma.fuelRequest.findUnique({ where: { id: row.id } });
+    if (claim.count === 0) {
+      const who = updated?.reviewedBy || updated?.declinedBy || 'another Head of Engineering';
+      return res.status(409).json({
+        error: 'Already ' + (updated?.status === 'Declined' ? 'declined' : 'approved') + ' by ' + who + hoeWhen(updated?.reviewedAt || updated?.declinedAt) + ' — nothing more to do here.',
+        reviewedBy: who,
+      });
+    }
+    await settleHoeNotices(row.id);
+    await notify('Lubricant', approve ? 'Lubricant draw validated — TM authorisation needed' : 'Lubricant draw declined by HOE', `${row.reference} • ${row.quantity.toLocaleString()} L of ${row.fuelType} for ${(row as any).targetType || row.requestedFor || 'internal use'} — ${approve ? 'validated by ' + by + ', awaiting the Transport Manager.' : 'declined: ' + reason}`, approve ? 'info' : 'warning', 'Transport Manager,Lubricant,Head of Engineering,Engineering Manager,Engineering,Platform Admin', { module: 'Fuel & Lubricant', eventKey: approve ? 'fuel.hoe_approved' : 'fuel.hoe_declined', refId: row.id, refLabel: row.reference, actionRoles: approve ? ['Transport Manager'] : [] });
     res.json(updated);
   } catch (e: any) {
     res.status(500).json({ error: e.message });
@@ -7170,10 +10692,42 @@ app.post('/api/fuel-requests/:id/dispense', authenticate, async (req: any, res) 
           lubricantUnit(row.fuelType) + ' by ' + (row.dispensedBy || 'the desk') + '.',
       });
     }
+    // APPROVAL GATE (owner word: nothing leaves the tank unapproved). The desk
+    // screen only offers Dispense once the Transport Manager has authorised the
+    // draw; the route used to accept any row that was not Declined/Dispensed, so
+    // an engineering draw could be poured past the Head of Engineering and the
+    // pump itself stamped the authoriser. The chain the UI prints is the chain
+    // the API enforces: Requested -> (HOE Approved) -> Authorized -> Dispensed.
+    if (row.status !== 'Authorized') {
+      // Only the store's own draw waits on Engineering (see the PATCH gate);
+      // Operations' diesel is the Transport Manager's to release.
+      const waitingOnStore = row.status === 'Requested'
+        ? (row.source === 'Internal Use' && (await storeFuelRaisers([row])).has(String((row as any).requestedById || '')))
+        : false;
+      return res.status(409).json({
+        error:
+          row.reference +
+          ' has not been authorised yet' +
+          (row.status === 'HOE Approved'
+            ? ' — the Transport Manager still has to release the litres before the pump pours.'
+            : waitingOnStore
+              ? ' — the Head of Engineering reviews it first, then the Transport Manager authorises it.'
+              : ' — the Transport Manager authorises the draw, then the desk dispenses it.'),
+      });
+    }
     const quantity = Number(req.body?.quantity ?? row.quantity);
     if (!Number.isFinite(quantity) || quantity <= 0) {
       return res.status(400).json({ error: 'quantity must be a positive number of litres' });
     }
+    /*
+     * OFFLINE SYNC (18 Nov 2026). The pump attendant's phone can pour with no
+     * signal and sync hours later. When it does, it sends the exact moment the
+     * fuel went in, so the pour is priced at the blend that was in force THEN —
+     * a tanker that arrived while the phone was offline must not re-price a fill
+     * that already happened. Bounded so a wild timestamp cannot rewrite history.
+     */
+    const now = new Date();
+    const pouredAt = pouredAtStamp(req.body?.dispensedAt, now);
     const stock = await ensureLubricantStock(row.fuelType);
     if (quantity > stock.quantity) {
       return res.status(409).json({
@@ -7182,35 +10736,72 @@ app.post('/api/fuel-requests/:id/dispense', authenticate, async (req: any, res) 
       });
     }
     const prices = await lubricantPrices();
-    let unitPrice = prices[row.fuelType] || 0;
-    // Only the Transport Manager (who owns the price) may override it.
-    const typedPrice = Number(req.body?.unitPrice);
-    const ownsPricing = ['Transport Manager', 'Platform Admin'].includes(String(req.user?.role || ''))
-      || (Array.isArray(req.user?.roles) && req.user.roles.some((r: string) => ['Transport Manager', 'Platform Admin'].includes(r)));
-    if (Number.isFinite(typedPrice) && typedPrice > 0) {
-      if (!ownsPricing) {
-        return res.status(403).json({ error: 'The price per litre is the Transport Manager\'s — the desk cannot type a cost.' });
-      }
-      unitPrice = typedPrice;
+    // THE APPLIED UNIT COST IS THE TANK'S BLEND (18 Nov 2026), read once and
+    // snapshotted onto the row: history is locked at the price that was live
+    // when this truck fuelled, so a later tanker cannot move an old trip's cost.
+    // For an offline pour the blend is the one in force at `pouredAt`.
+    /*
+     * THE BLEND IS THE ONLY PRICE A POUR CAN CARRY (18 Nov 2026).
+     *
+     * This route let the Transport Manager type a rate at the pump, which
+     * quietly undid the tank's weighted average: a litre drawn from a tank
+     * holding two deliveries at different prices was charged whatever was
+     * typed, and the diesel discrepancy the blend exists to remove walked
+     * straight back in through the front door. The applied cost is the blend in
+     * force when the fuel went in — read here, snapshotted onto the row, and
+     * not editable by anybody, including the seat that owns the price. A
+     * delivery is priced where it enters the tank; a pour only reads the result.
+     */
+    if (
+      req.body?.unitPrice !== undefined &&
+      req.body?.unitPrice !== null &&
+      String(req.body.unitPrice).trim() !== ''
+    ) {
+      return res.status(400).json({
+        error:
+          "The applied price is the tank's blended cost — it cannot be typed at the pump. Log the delivery with its own price instead.",
+      });
     }
-    if (unitPrice <= 0) {
+    const offNow = now.getTime() - pouredAt.getTime() > 60_000;
+    // THE BLEND, NOT THE LAST DELIVERY (owner's diesel rule, 20 Nov 2026):
+    //   10,000 L at ₦1,700 + 30,000 L at ₦1,800 = ₦71m / 40,000 L = ₦1,775.
+    // Every pour is charged that, on direct cost and indirect cost alike.
+    const blended = offNow ? await wacAt(row.fuelType, pouredAt) : Number((stock as any).wac ?? 0);
+    /*
+     * COST IS NOT PRICE (18 Nov 2026).
+     *
+     * The blend was written into `unitPrice`, and `unitPrice` is what the partner
+     * is billed — so the company sold diesel at its own average and earned
+     * nothing on it. A draw for an outside company is billed at the Transport
+     * Manager's standing price and costs the tank's blend; a draw for our own
+     * truck passes through at cost. Both are snapshotted, so the margin on a sale
+     * is a fact about that sale instead of a guess made months later.
+     */
+    const costPrice = blended > 0 ? roundMoney(blended) : Number(prices[row.fuelType] ?? 0) || 0;
+    if (costPrice <= 0) {
       return res.status(409).json({ error: 'The Transport Manager has not set the ' + row.fuelType + ' price per litre yet — the amount cannot be computed.' });
     }
+    const outbound = String(row.requestedFor ?? '').trim();
+    const external = String(row.source ?? '') === 'Walk-In Sale'
+      || (!!outbound && !/^petroline$/i.test(outbound));
+    const standing = Number(prices[row.fuelType] ?? 0) || 0;
+    const unitPrice = external && standing > 0 ? roundMoney(standing) : costPrice;
     const by = String(req.body?.dispensedBy || '').trim() || req.user?.name || req.user?.email || 'Fuel desk';
     const paymentStatus = ['Paid', 'Unpaid', 'Credit'].includes(String(req.body?.paymentStatus || '').trim())
       ? String(req.body.paymentStatus).trim()
       : row.paymentStatus || 'Unpaid';
     const amount = Math.round(quantity * unitPrice * 100) / 100;
-    const now = new Date();
     const updated = await prisma.fuelRequest.update({
       where: { id: row.id },
       data: {
         quantity,
         unitPrice,
+        // What those litres cost the tank — the other half of the margin.
+        unitCost: costPrice,
         amount,
         status: 'Dispensed',
         dispensedBy: by,
-        dispensedAt: now,
+        dispensedAt: pouredAt,
         paymentStatus,
         paymentRef: String(req.body?.paymentRef || '').trim() || row.paymentRef || null,
         // A desk that clears and draws in one motion still leaves the stamp.
@@ -7219,6 +10810,38 @@ app.post('/api/fuel-requests/:id/dispense', authenticate, async (req: any, res) 
         note: String(req.body?.note || '').trim() || row.note || null,
       },
     });
+    // THE TRUCK'S DISPATCH PAYS FOR ITS OWN DIESEL (owner word, 17 Nov 2026).
+    // A draw tied to a head whose truck is on a load becomes a line on that
+    // dispatch's cost sheet, so direct cost moves the moment the pump pours —
+    // and only once per draw (the reference is the guard).
+    try {
+      if (row.tripId) {
+        const trip: any = await prisma.trip.findUnique({
+          where: { id: row.tripId },
+          select: { id: true, directCosts: true },
+        });
+        if (trip) {
+          const sheet: any =
+            trip.directCosts && typeof trip.directCosts === 'object' ? { ...(trip.directCosts as any) } : {};
+          const draws: any[] = Array.isArray(sheet.fuelDraws) ? [...sheet.fuelDraws] : [];
+          if (!draws.some((d: any) => d && d.ref === row.reference)) {
+            draws.push({
+              ref: row.reference,
+              fuelType: row.fuelType,
+              litres: quantity,
+              cost: amount,
+              plate: row.plateNumber || '',
+              at: pouredAt.toISOString(),
+              by,
+            });
+            sheet.fuelDraws = draws;
+            await prisma.trip.update({ where: { id: trip.id }, data: { directCosts: sheet } });
+          }
+        }
+      }
+    } catch {
+      /* the disbursal stands even if the cost line cannot be written */
+    }
     const after = await prisma.lubricantStock.update({
       where: { fuelType: row.fuelType },
       data: { quantity: { decrement: quantity } },
@@ -7235,7 +10858,7 @@ app.post('/api/fuel-requests/:id/dispense', authenticate, async (req: any, res) 
         await notify('Lubricant', row.fuelType + ' Inventory is running low',
           'Current Stock: ' + after.quantity.toLocaleString() + ' ' + unit + ' (minimum ' + after.minLevel.toLocaleString() + ')',
           'warning', 'Lubricant,Lubricant Manager,Fuel Manager,Fleet Operations,Transport Manager',
-          { module: 'Fuel & Lubricant', eventKey: 'fuel.low_stock', refLabel: row.fuelType, actionRoles: ['Transport Manager'] });
+          { module: 'Fuel & Lubricant', eventKey: 'fuel.low_stock', refId: String(after.id), refLabel: row.fuelType, actionRoles: ['Transport Manager'] });
       }
       if (paymentStatus === 'Unpaid') {
         await notify('Lubricant', 'Payment pending — ' + row.reference,
@@ -7505,28 +11128,37 @@ app.get('/api/notifications', authenticate, async (req: any, res) => {
   const where: any = { AND: [await notificationScope(req), notDismissed(req)] };
   if (notifModule) where.AND.push({ module: notifModule });
   if (notifAction) {
-    // A reader's own queue: rows whose action roles include one of theirs.
-    const askedRoles = [req.user?.role, ...(Array.isArray(req.user?.roles) ? req.user.roles : [])].filter(Boolean);
+    // A reader's own queue: rows whose action roles include one of the DESK's
+    // spellings. Exact role strings here meant the Engineering seat got 1 row
+    // while its own head's queue held 37, and the store got 0 while 71 waited
+    // (17 Nov 2026) — the same family fix the summary already uses.
+    const askedRoles = seatedRoles(req);
     where.AND.push({ actionRoles: { hasSome: askedRoles } });
   }
   if (notifUnread) where.AND.push(unreadForUser(req));
   const notifRows = await prisma.notification.findMany({
     where,
     orderBy: { createdAt: 'desc' },
-    take: req.query?.limit ? Math.min(Number(req.query.limit) || 50, 500) : undefined,
+    // A cap, not a guess: without ?limit this answered with EVERY notification
+    // ever raised (3.9 MB for the Transport Manager). The bell, the badge poller
+    // and the notifications page read the newest rows; 300 covers them and the
+    // client can still ask for a specific window.
+    take: req.query?.limit ? Math.min(Number(req.query.limit) || 50, 500) : 300,
   });
   const me = String(req.user?.id || '');
-  const myRoles = [req.user?.role, ...(Array.isArray(req.user?.roles) ? req.user.roles : [])].filter(
-    Boolean,
-  );
+  const myRoles = seatedRoles(req);
   const readIds = new Set(
     notifRows
       .filter((row: any) => row.read || (row.readBy || []).includes(me))
       .map((row: any) => row.id),
   );
-  // "Needs me" is this reader's own work: the row names the roles that must act.
-  const mineToAct = (row: any) =>
-    (row.actionRoles || []).some((role: string) => myRoles.includes(role));
+  // The oversight lane's list is its queue: a row is marked `open` only while
+  // the record it names is still waiting (see openDecisionIds), so the bell can
+  // show the same decisions its number counts and leave the history to the
+  // centre.
+  const decisionList = decisionSeat(req);
+  const openDecisions = decisionList ? await openForSeat(req, notifRows) : new Set<string>();
+
   // ONE response. A second res.json() here sent the same list twice and threw
   // ERR_HTTP_HEADERS_SENT on every poll — the desk's bell polled this route, so
   // the error log filled with a crash that was never a crash. The richer body
@@ -7535,7 +11167,8 @@ app.get('/api/notifications', authenticate, async (req: any, res) => {
     notifRows.map((row: any) => ({
       ...row,
       read: readIds.has(row.id),
-      actionRequired: mineToAct(row),
+      actionRequired: waitsOn(row, myRoles),
+      ...(decisionList ? { open: openDecisions.has(row.id) } : {}),
       actionRoles: row.actionRoles || [],
       readBy: undefined,
     })),
@@ -7547,6 +11180,27 @@ app.post('/api/notifications', authenticate, async (req, res) => {
   // caller that only knows its title and audience still produces a row the
   // Transport Manager can filter, sort and count.
   const filed = classifyNotification(req.body || {});
+  /*
+   * THE SAME RULE AS notify() — BECAUSE THIS IS THE ROUTE THAT BROKE IT
+   * (18 Nov 2026). The fleet registry posts its asset-status rows from the
+   * browser through this endpoint, so `notify()`'s dedupe never saw them: one
+   * truck collected 45 "Asset Status Changed" rows for the same id, each with a
+   * badge and a toast. A repeat inside the window returns the row that already
+   * exists instead of minting another — a day's window for a STATE, two minutes
+   * for everything else.
+   */
+  const postedKey = req.body?.eventKey ? String(req.body.eventKey) : null;
+  const postedRef = req.body?.refId ? String(req.body.refId) : null;
+  if (postedKey && postedRef) {
+    const since = REPEATED_EVENT_KEYS.has(postedKey)
+      ? startOfLagosDay()
+      : new Date(Date.now() - 2 * 60 * 1000);
+    const duplicate = await prisma.notification.findFirst({
+      where: { eventKey: postedKey, refId: postedRef, createdAt: { gte: since } },
+      orderBy: { createdAt: 'desc' },
+    });
+    if (duplicate) return res.json({ ...duplicate, duplicate: true });
+  }
   res.json(
     await prisma.notification.create({
       data: {
@@ -7610,18 +11264,30 @@ app.post('/api/notifications/clear', authenticate, async (req: any, res) => {
 app.post('/api/notifications/mark-all-read', authenticate, async (req: any, res) => {
   // Optionally narrowed to one module — "I have read what Engineering sent".
   const markModule = String(req.body?.module || '').trim();
-  const where: any = { AND: [await notificationScope(req), notDismissed(req)] };
-  if (markModule) where.AND.push({ module: markModule });
-  const rows = await prisma.notification.findMany({ where, select: { id: true, readBy: true } });
   const me = String(req.user?.id || '');
-  const pending = rows.filter((row: any) => !(row.readBy || []).includes(me));
-  for (const row of pending) {
-    await prisma.notification.update({
-      where: { id: row.id },
-      data: { readBy: [...(row.readBy || []), me] },
-    });
+  const where: any = { AND: [await notificationScope(req), notDismissed(req), { NOT: { readBy: { has: me } } }] };
+  if (markModule) where.AND.push({ module: markModule });
+  /**
+   * ONE STATEMENT, NOT ONE ROUND TRIP PER ROW (18 Nov 2026).
+   *
+   * The Transport Manager's centre holds thousands of unread rows, and this used
+   * to update them one at a time — the button looked like it did nothing and the
+   * request timed out before it finished. "Mark all as read" is a bulk read; it
+   * is now a single append of this user's id to `readBy`, which is still theirs
+   * alone (colleagues' arrays are untouched).
+   */
+  const ids = await prisma.notification.findMany({ where, select: { id: true } });
+  const marked = ids.length;
+  const CHUNK = 2000;
+  for (let i = 0; i < ids.length; i += CHUNK) {
+    const list = ids.slice(i, i + CHUNK).map((r) => r.id).join(',');
+    await prisma.$executeRaw`
+      UPDATE "Notification"
+         SET "readBy" = array_append(COALESCE("readBy", ARRAY[]::text[]), ${me})
+       WHERE id = ANY(string_to_array(${list}, ','))
+         AND NOT (${me} = ANY(COALESCE("readBy", ARRAY[]::text[])))`;
   }
-  res.json({ ok: true, marked: pending.length });
+  res.json({ ok: true, marked });
 });
 
 // --- MESSAGES / CONVERSATIONS (enterprise chat) ---
@@ -7697,41 +11363,75 @@ function isEmptyThread(c: any): boolean {
  * opens Messages. Idempotent: a trip already carrying a conversation is skipped,
  * so history and existing messages are never touched.
  */
+/**
+ * NOTHING IS PRE-CREATED ANY MORE (17 Nov 2026).
+ *
+ * A dispatch used to get one conversation stuffed with every seat by name —
+ * Transport Manager, Fleet Operations, Tracking, Security, Partner — and every
+ * staff account could read and write in it. That is a room, not a chat: the
+ * Tracking desk and the Procurement desk ended up on the same page and the
+ * Transport Manager watched both. Threads now open per PERSON on first visit
+ * (myDispatchThread), so there is nothing to create ahead of the first word.
+ */
 async function ensureDispatchThreads() {
-  const trips = await prisma.trip.findMany({
-    where: { status: { in: CHAT_THREAD_STATUSES } },
-    select: {
-      id: true,
-      customer: true,
-      truckReg: true,
-      driverName: true,
-      dropoff: true,
+  return;
+}
+
+/** Is this user one of the accounts in the thread? */
+function isThreadMember(convo: any, userId: string) {
+  const ids: string[] = Array.isArray(convo?.memberIds) ? convo.memberIds.map(String) : [];
+  return Boolean(userId) && ids.includes(userId);
+}
+
+/** The active partner-portal accounts behind a company name. */
+async function partnerUserIdsForCompany(company: string): Promise<string[]> {
+  const wanted = String(company || '').trim().toLowerCase();
+  if (!wanted) return [];
+  const rows = await prisma.user.findMany({
+    where: { status: 'Active', role: 'Customer Portals (External)' },
+    select: { id: true, partnerCompanyName: true, email: true, role: true },
+  });
+  return rows
+    .filter((u: any) => {
+      const own = String(
+        u.partnerCompanyName || partnerCompanyFromEmailFallback(u.email, u.role) || '',
+      )
+        .trim()
+        .toLowerCase();
+      return Boolean(own) && (own === wanted || samePartnerCompany(own, wanted));
+    })
+    .map((u: any) => String(u.id));
+}
+
+/**
+ * MY conversation on a dispatch — the account that opened it, and the partner's
+ * own portal accounts. Found when it exists, created on first visit.
+ */
+async function myDispatchThread(tripId: string, user: any) {
+  const uid = String(user?.id || '');
+  const threads = await prisma.conversation.findMany({ where: { tripId } });
+  const mine = threads.find((c: any) => isThreadMember(c, uid));
+  if (mine) return mine;
+  const trip: any = await prisma.trip.findUnique({
+    where: { id: tripId },
+    select: { customer: true, truckReg: true, driverName: true, dropoff: true },
+  });
+  const partnerIds = await partnerUserIdsForCompany(String(trip?.customer || ''));
+  return prisma.conversation.create({
+    data: {
+      kind: 'trip',
+      name: (trip?.customer || 'Petroline') + ' · ' + (trip?.dropoff || 'Dispatch'),
+      subtitle: [trip?.truckReg, trip?.driverName]
+        .filter((v: any) => v && String(v).trim() && v !== 'Unassigned')
+        .join(' · '),
+      tripId,
+      participants: [user?.role || 'Ops', 'Partner'],
+      memberIds: Array.from(new Set([uid, ...partnerIds])),
+      messages: [],
+      unread: 0,
+      lastAt: '',
     },
   });
-  if (!trips.length) return;
-  const existing = await prisma.conversation.findMany({
-    where: { tripId: { in: trips.map((t: any) => t.id) } },
-    select: { tripId: true },
-  });
-  const have = new Set(existing.map((e: any) => e.tripId));
-  for (const t of trips) {
-    if (have.has(t.id)) continue;
-    await prisma.conversation.create({
-      data: {
-        kind: 'trip',
-        name: (t.customer || 'Petroline') + ' · ' + t.dropoff,
-        subtitle: [t.truckReg, t.driverName]
-          .filter((v: any) => v && String(v).trim() && v !== 'Unassigned')
-          .join(' · '),
-        tripId: t.id,
-        participants: ['Transport Manager', 'Fleet Operations', 'Tracking', 'Security', 'Partner'],
-        memberIds: [],
-        messages: [],
-        unread: 0,
-        lastAt: '',
-      },
-    });
-  }
 }
 
 /** How far THIS user has read in each conversation (0 = never opened). */
@@ -7751,19 +11451,18 @@ function messageTime(m: any): number {
   return Number.isNaN(t) ? 0 : t;
 }
 
-/** May this viewer READ this conversation? */
+/**
+ * May this viewer READ this conversation?
+ *
+ * P2P (17 Nov 2026): a thread belongs to the accounts IN it. A dispatch thread
+ * is no longer the dispatch's public room, so "same partner company" is not
+ * access — being one of the two people is. The workshop's truck file stays the
+ * department's own, and its send gate checks the roles.
+ */
 async function canAccessConversation(req: any, convo: any): Promise<boolean> {
-  if (!isPartnerRequest(req)) {
-    // Staff may always read trip threads and their own DMs/groups.
-    return true;
-  }
-  if (!convo?.tripId) return false;
-  const trip = await prisma.trip.findUnique({
-    where: { id: convo.tripId },
-    select: { customer: true },
-  });
-  if (!trip) return false;
-  return samePartnerCompany(trip.customer, await partnerCompanyOf(req));
+  const uid = String(req.user?.id || '');
+  if (!isPartnerRequest(req) && convo?.kind === 'maintenance') return true;
+  return isThreadMember(convo, uid);
 }
 
 /** Self-visible chat participants of the STAFF directory (partners excluded). */
@@ -7836,6 +11535,26 @@ function serializeConversation(c: any, viewerId: string, readAt: number) {
   };
 }
 
+/**
+ * ONE WRITE AT A TIME PER THREAD (17 Nov 2026).
+ *
+ * A thread's messages live in a single JSON column and every send was a
+ * read-modify-write of it: two desks typing at once both read the same list,
+ * both appended their own line, and the slower save erased the other's words.
+ * Measured on the live desk — six quick messages delivered two, and a thread
+ * with two people typing lost half of a nine-message burst.
+ *
+ * Every mutation of the list (send, edit, recall, react) now takes a row lock
+ * on the conversation first, so concurrent writes queue up and every word
+ * lands, in the order it was typed.
+ */
+async function withConversationLock<T>(conversationId: string, work: (tx: any) => Promise<T>): Promise<T> {
+  return prisma.$transaction(async (tx: any) => {
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(hashtext(${conversationId}))`;
+    return work(tx);
+  });
+}
+
 /** Shared helper: the sender of a message becomes its first reader. */
 async function markSelfRead(userId: string, conversationId: string, at: Date) {
   await prisma.conversationRead.upsert({
@@ -7869,32 +11588,69 @@ app.get('/api/conversations', authenticate, async (req: any, res) => {
       const mine = new Set(
         trips.filter((t: any) => samePartnerCompany(t.customer, company)).map((t: any) => t.id),
       );
-      // Partners see: their company's dispatch threads, plus the partner chat
-      // staff opened with THEIR company (member of it, message present).
-      visible = audible.filter(
-        (c: any) =>
-          (c.tripId && mine.has(c.tripId)) ||
-          (c.kind === 'partner' &&
-            Array.isArray(c.memberIds) &&
-            c.memberIds.map(String).includes(uid)),
-      );
+      // Partners see the threads they are IN — their own dispatch chats with a
+      // named person, and the company chat staff opened with them. Being of the
+      // same company is no longer access to somebody else's conversation.
+      visible = audible.filter((c: any) => isThreadMember(c, uid));
       void companyKey;
+      void mine;
     } else {
-      // Staff see trip threads (minus dead empty closed ones), plus the DMs
-      // and groups they belong to. Maintenance threads are the department's
-      // own file on a truck — every Engineering desk reads them, because the
-      // whole point is that the workshop, the Head and the Transport Manager
-      // are looking at the same truck.
+      // Staff see the threads they are IN — their own dispatch chats, their
+      // DMs and groups — plus the workshop's truck files, which stay the
+      // department's because a repair is argued by the whole workshop.
       const uid = String(req.user.id);
       visible = audible.filter(
-        (c: any) =>
-          c.tripId ||
-          c.kind === 'maintenance' ||
-          (Array.isArray(c.memberIds) && c.memberIds.map(String).includes(uid)),
+        (c: any) => c.kind === 'maintenance' || isThreadMember(c, uid),
       );
     }
     const read = await readMapFor(req.user.id, visible.map((c: any) => c.id));
-    res.json(visible.map((c: any) => serializeConversation(c, req.user.id, read.get(c.id) || 0)));
+    /**
+     * NAME THE PERSON, NOT THE ROOM (17 Nov 2026).
+     *
+     * A partner holds one thread per staff account now, so two dispatch rows
+     * both called "Saba Steel · PH" would be the same confusion in the other
+     * direction. The partner reads who is talking to them; staff keep the
+     * partner's name, because that is who they are writing to.
+     */
+    const partnerView = isPartnerRequest(req);
+    const viewersName = new Map<string, { name: string; role: string }>();
+    if (partnerView) {
+      const uid = String(req.user.id);
+      const others = new Set<string>();
+      for (const c of visible) {
+        for (const id of (Array.isArray(c.memberIds) ? c.memberIds : []).map(String)) {
+          if (id && id !== uid) others.add(id);
+        }
+      }
+      if (others.size) {
+        const rows = await prisma.user.findMany({
+          where: { id: { in: Array.from(others) } },
+          select: { id: true, name: true, role: true },
+        });
+        for (const u of rows) {
+          if (u.role !== 'Customer Portals (External)') {
+            viewersName.set(u.id, { name: u.name, role: u.role });
+          }
+        }
+      }
+    }
+    res.json(
+      visible.map((c: any) => {
+        const payload = serializeConversation(c, req.user.id, read.get(c.id) || 0);
+        if (partnerView && viewersName.size) {
+          const uid = String(req.user.id);
+          const other = (Array.isArray(c.memberIds) ? c.memberIds : [])
+            .map(String)
+            .find((id: string) => id !== uid && viewersName.has(id));
+          if (other) {
+            const who = viewersName.get(other)!;
+            payload.name = who.name;
+            payload.subtitle = [who.role, payload.subtitle].filter(Boolean).join(' · ');
+          }
+        }
+        return payload;
+      }),
+    );
   } catch (e: any) {
     res.status(500).json({ error: e.message });
   }
@@ -7920,21 +11676,13 @@ app.get('/api/conversations/unread', authenticate, async (req: any, res) => {
       const mine = new Set(
         trips.filter((t: any) => samePartnerCompany(t.customer, company)).map((t: any) => t.id),
       );
-      // Same rule as the list: own dispatch threads plus their company's chat.
-      visible = audible.filter(
-        (c: any) =>
-          (c.tripId && mine.has(c.tripId)) ||
-          (c.kind === 'partner' &&
-            Array.isArray(c.memberIds) &&
-            c.memberIds.map(String).includes(uid)),
-      );
+      // Same rule as the list: only the threads this account is in.
+      visible = audible.filter((c: any) => isThreadMember(c, uid));
+      void mine;
     } else {
       const uid = String(req.user.id);
       visible = audible.filter(
-        (c: any) =>
-          c.tripId ||
-          c.kind === 'maintenance' ||
-          (Array.isArray(c.memberIds) && c.memberIds.map(String).includes(uid)),
+        (c: any) => c.kind === 'maintenance' || isThreadMember(c, uid),
       );
     }
     const read = await readMapFor(req.user.id, visible.map((c: any) => c.id));
@@ -8017,13 +11765,14 @@ app.post('/api/conversations', authenticate, async (req: any, res) => {
     // DISPATCH CHAT — open the dispatch thread directly (it already exists);
     // reusing means there is never a second thread for one dispatch.
     if (String(req.body?.tripId || '').trim()) {
+      // ONE THREAD PER PERSON. Opening a dispatch gives the caller their OWN
+      // conversation with the partner — never somebody else's page.
       const tripId = String(req.body.tripId).trim();
-      const existingConvo = await prisma.conversation.findFirst({ where: { tripId } });
-      if (existingConvo) {
-        const read = await readMapFor(req.user.id, [existingConvo.id]);
-        return res.json(serializeConversation(existingConvo, req.user.id, read.get(existingConvo.id) || 0));
-      }
-      return res.status(404).json({ error: 'That dispatch has no chat thread yet' });
+      const trip = await prisma.trip.findUnique({ where: { id: tripId }, select: { id: true } });
+      if (!trip) return res.status(404).json({ error: 'That dispatch does not exist' });
+      const mineThread = await myDispatchThread(tripId, req.user);
+      const read = await readMapFor(req.user.id, [mineThread.id]);
+      return res.json(serializeConversation(mineThread, req.user.id, read.get(mineThread.id) || 0));
     }
     const members = await chatMemberIds(req.body?.memberIds);
     const me = String(req.user.id);
@@ -8083,12 +11832,11 @@ app.post('/api/conversations/:id/messages', authenticate, async (req: any, res) 
       return res.status(403).json({ error: 'This conversation belongs to another company' });
     }
     const isStaff = !isPartnerRequest(req);
-    // A truck's maintenance thread is open to the whole department (see the
-    // list's own rule); DMs and groups stay member-only.
-    if (isStaff && !convo.tripId && convo.kind !== 'maintenance') {
+    // P2P: only the people in a thread write in it — a dispatch thread is two
+    // accounts' conversation now, not the dispatch's room.
+    if (convo.kind !== 'maintenance') {
       const uid = String(req.user.id);
-      const memberIds: string[] = Array.isArray(convo.memberIds) ? convo.memberIds.map(String) : [];
-      if (!memberIds.includes(uid)) {
+      if (!isThreadMember(convo, uid)) {
         return res.status(403).json({ error: 'You are not part of this conversation' });
       }
     }
@@ -8107,20 +11855,25 @@ app.post('/api/conversations/:id/messages', authenticate, async (req: any, res) 
     // Language policy: refuse abuse before it can ever reach the thread.
     const rejected = messageRejectedByPolicy(body);
     if (rejected) return res.status(400).json({ error: rejected });
-    const messages = Array.isArray(convo.messages) ? [...(convo.messages as any[])] : [];
+    // Append under the thread's lock: the list is re-read inside the lock, so a
+    // message written a millisecond earlier cannot be overwritten by this one.
     const at = new Date().toISOString();
-    messages.push({
-      id: 'm' + (messages.length + 1) + '-' + Date.now().toString(36),
-      author: req.user?.name || req.user?.email || 'Unknown',
-      authorId: req.user?.id || null,
-      role: isPartnerRequest(req) ? 'Partner' : req.user?.role || 'Ops',
-      body,
-      at,
-      reactions: [],
-    });
-    const updated = await prisma.conversation.update({
-      where: { id: convo.id },
-      data: { messages, lastAt: at },
+    const updated = await withConversationLock(convo.id, async (tx) => {
+      const fresh = await tx.conversation.findUnique({ where: { id: convo.id } });
+      const messages = Array.isArray(fresh?.messages) ? [...(fresh!.messages as any[])] : [];
+      messages.push({
+        id: 'm' + (messages.length + 1) + '-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 7),
+        author: req.user?.name || req.user?.email || 'Unknown',
+        authorId: req.user?.id || null,
+        role: isPartnerRequest(req) ? 'Partner' : req.user?.role || 'Ops',
+        body,
+        at,
+        reactions: [],
+      });
+      return tx.conversation.update({
+        where: { id: convo.id },
+        data: { messages, lastAt: at },
+      });
     });
     // The sender has by definition read their own thread up to this message.
     await markSelfRead(req.user.id, convo.id, new Date(at));
@@ -8179,28 +11932,40 @@ app.patch('/api/conversations/:id/messages/:messageId', authenticate, async (req
     if (!(await canAccessConversation(req, convo))) {
       return res.status(403).json({ error: 'This conversation belongs to another company' });
     }
-    const messages = Array.isArray(convo.messages) ? [...(convo.messages as any[])] : [];
-    const idx = messages.findIndex((m: any) => m.id === req.params.messageId);
-    if (idx === -1) return res.status(404).json({ error: 'Message not found' });
-    const m = messages[idx]!;
-    if (String(m.authorId || '') !== String(req.user.id)) {
-      return res.status(403).json({ error: 'You can only change your own messages' });
-    }
-    if (req.body?.recall) {
-      m.recalled = true;
-      m.body = '';
-      delete m.editedAt;
-    } else {
-      const next = String(req.body?.body || '').trim();
-      if (!next) return res.status(400).json({ error: 'Message body is required' });
-      m.body = next;
-      m.editedAt = new Date().toISOString();
-    }
-    messages[idx] = m;
-    const updated = await prisma.conversation.update({
-      where: { id: convo.id },
-      data: { messages },
+    let failure: any = null;
+    const updated = await withConversationLock(convo.id, async (tx) => {
+      const fresh = await tx.conversation.findUnique({ where: { id: convo.id } });
+      const messages = Array.isArray(fresh?.messages) ? [...(fresh!.messages as any[])] : [];
+      const idx = messages.findIndex((m: any) => m.id === req.params.messageId);
+      if (idx === -1) {
+        failure = { code: 404, error: 'Message not found' };
+        return null;
+      }
+      const m = messages[idx]!;
+      if (String(m.authorId || '') !== String(req.user.id)) {
+        failure = { code: 403, error: 'You can only change your own messages' };
+        return null;
+      }
+      if (req.body?.recall) {
+        m.recalled = true;
+        m.body = '';
+        delete m.editedAt;
+      } else {
+        const next = String(req.body?.body || '').trim();
+        if (!next) {
+          failure = { code: 400, error: 'Message body is required' };
+          return null;
+        }
+        m.body = next;
+        m.editedAt = new Date().toISOString();
+      }
+      messages[idx] = m;
+      return tx.conversation.update({
+        where: { id: convo.id },
+        data: { messages },
+      });
     });
+    if (failure) return res.status(failure.code).json({ error: failure.error });
     res.json(serializeConversation(updated, req.user.id, Date.now()));
   } catch (e: any) {
     res.status(500).json({ error: e.message });
@@ -8221,30 +11986,41 @@ app.post('/api/conversations/:id/messages/:messageId/reactions', authenticate, a
     }
     const emoji = String(req.body?.emoji || '').trim();
     if (!emoji) return res.status(400).json({ error: 'Emoji is required' });
-    const messages = Array.isArray(convo.messages) ? [...(convo.messages as any[])] : [];
-    const idx = messages.findIndex((m: any) => m.id === req.params.messageId);
-    if (idx === -1) return res.status(404).json({ error: 'Message not found' });
-    if (messages[idx]!.recalled) return res.status(400).json({ error: 'Message was recalled' });
-    const m = messages[idx]!;
-    const reactions: any[] = Array.isArray(m.reactions) ? [...m.reactions] : [];
     const me = String(req.user.id);
-    const existingIdx = reactions.findIndex(
-      (r: any) => String(r.userId) === me && r.emoji === emoji,
-    );
-    if (existingIdx !== -1) {
-      reactions.splice(existingIdx, 1); // toggle off
-    } else {
-      // One emoji per person: replace any other reaction they had on this message.
-      const mineIdx = reactions.findIndex((r: any) => String(r.userId) === me);
-      if (mineIdx !== -1) reactions.splice(mineIdx, 1);
-      reactions.push({ emoji, userId: me, name: req.user?.name || 'Unknown' });
-    }
-    m.reactions = reactions;
-    messages[idx] = m;
-    const updated = await prisma.conversation.update({
-      where: { id: convo.id },
-      data: { messages },
+    let failure: any = null;
+    const updated = await withConversationLock(convo.id, async (tx) => {
+      const fresh = await tx.conversation.findUnique({ where: { id: convo.id } });
+      const messages = Array.isArray(fresh?.messages) ? [...(fresh!.messages as any[])] : [];
+      const idx = messages.findIndex((m: any) => m.id === req.params.messageId);
+      if (idx === -1) {
+        failure = { code: 404, error: 'Message not found' };
+        return null;
+      }
+      if (messages[idx]!.recalled) {
+        failure = { code: 400, error: 'Message was recalled' };
+        return null;
+      }
+      const m = messages[idx]!;
+      const reactions: any[] = Array.isArray(m.reactions) ? [...m.reactions] : [];
+      const existingIdx = reactions.findIndex(
+        (r: any) => String(r.userId) === me && r.emoji === emoji,
+      );
+      if (existingIdx !== -1) {
+        reactions.splice(existingIdx, 1); // toggle off
+      } else {
+        // One emoji per person: replace any other reaction they had on this message.
+        const mineIdx = reactions.findIndex((r: any) => String(r.userId) === me);
+        if (mineIdx !== -1) reactions.splice(mineIdx, 1);
+        reactions.push({ emoji, userId: me, name: req.user?.name || 'Unknown' });
+      }
+      m.reactions = reactions;
+      messages[idx] = m;
+      return tx.conversation.update({
+        where: { id: convo.id },
+        data: { messages },
+      });
     });
+    if (failure) return res.status(failure.code).json({ error: failure.error });
     res.json(serializeConversation(updated, req.user.id, Date.now()));
   } catch (e: any) {
     res.status(500).json({ error: e.message });
@@ -8730,6 +12506,409 @@ app.use((err: any, req: any, res: any, _next: any) => {
   const status = Number(err?.status);
   console.error(`[api] ${req?.method} ${req?.originalUrl} failed:`, err?.message || err);
   res.status(status >= 400 && status < 600 ? status : 500).json({ error: err?.message || 'Server error' });
+});
+
+// ---- TANK DIPS: the reconciliation the Transport Manager signs ------------
+/*
+ * THE BOOK CAN ONLY TELL YOU ABOUT ARITHMETIC (18 Nov 2026).
+ *
+ * The tank card's variance is derived from the ledger itself — closing balance
+ * minus inbound plus disbursed — so it can only reveal a gap in the book, never
+ * a short delivery or a litre drawn off the stick. What settles a tank is a
+ * physical reading. A dip stores the book figure it was taken against, the
+ * litres actually in the tank, the difference and what that difference is worth
+ * at the blend — so "415 L unexplained" becomes a naira number the Manager can
+ * sign, and the tank moves to what the stick says in the same act.
+ */
+/** The money on a dip belongs with the blend it was valued at. */
+const stripDipMoney = (row: any) => ({ ...row, unitWac: null, varianceValue: null });
+
+app.get('/api/lubricant/dips', authenticate, async (req: any, res) => {
+  try {
+    const fuelType = String(req.query.fuelType || '').trim();
+    const rows = await prisma.lubricantDip.findMany({
+      where: LUBRICANT_TYPES.includes(fuelType) ? { fuelType } : {},
+      orderBy: { createdAt: 'desc' },
+      take: 60,
+    });
+    // The litres are the department's business; the money on the dip is the
+    // Transport Manager's, exactly like the blend itself.
+    if (userSeesFuelCost(req)) return res.json(rows);
+    return res.json(rows.map(stripDipMoney));
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+/**
+ * WAC AUDIT: does each line's stored average match what its own ledger says?
+ *
+ * The store's ₦272M valuation rests on `currentWac`, and most of those numbers
+ * were backfilled from `unitCost` rather than computed from purchases — so they
+ * are "the last known price", not an average. This rebuilds the average from the
+ * Purchase rows that do exist (and lets Issues/Returns move quantity at it) and
+ * reports every line where the two disagree by more than 1%. It writes nothing:
+ * it is the answer to "how much of the valuation is evidenced?".
+ *
+ * A line whose purchases predate the movement ledger cannot be rebuilt at all;
+ * the note says so instead of pretending the two agree.
+ */
+app.get('/api/inventory/wac-audit', authenticate, authorize('Transport Manager', 'Platform Admin', 'Head of Procurement', 'Head of Inventory', ...PROCUREMENT_ROLES), async (_req, res) => {
+  try {
+    const items = await prisma.inventoryItem.findMany({
+      select: { sku: true, name: true, stock: true, unitCost: true, currentWac: true, lastPurchasePrice: true },
+    });
+    const moves = await prisma.inventoryMovement.findMany({
+      where: { kind: { in: ['Purchase', 'Issue', 'Return'] } },
+      orderBy: { actedAt: 'asc' },
+      select: { sku: true, kind: true, quantity: true, unitCost: true },
+    });
+    const book = new Map<string, { qty: number; value: number }>();
+    for (const m of moves) {
+      const row = book.get(m.sku) ?? { qty: 0, value: 0 };
+      const qty = Math.abs(Number(m.quantity ?? 0));
+      if (m.kind === 'Purchase' && Number(m.unitCost ?? 0) > 0) {
+        row.qty += qty;
+        row.value += qty * Number(m.unitCost);
+      } else if (row.qty > 0.0001) {
+        // Outgoing units leave at the average; a return puts them back at it.
+        const wac = row.value / row.qty;
+        const out = Math.min(qty, row.qty);
+        row.qty += m.kind === 'Return' ? out : -out;
+        row.value += m.kind === 'Return' ? out * wac : -out * wac;
+      }
+      book.set(m.sku, row);
+    }
+    let covered = 0;
+    let storedValue = 0;
+    let ledgerValue = 0;
+    const mismatches: any[] = [];
+    for (const item of items) {
+      const row = book.get(item.sku);
+      if (!row || row.qty <= 0.0001) continue;
+      covered += 1;
+      const stored = Number((item as any).currentWac ?? 0) || Number(item.unitCost ?? 0) || 0;
+      const ledger = row.value / row.qty;
+      storedValue += stored;
+      ledgerValue += ledger;
+      if (Math.abs(ledger - stored) / Math.max(1, ledger) > 0.01) {
+        mismatches.push({
+          sku: item.sku,
+          name: item.name,
+          stock: item.stock,
+          stored: roundMoney(stored),
+          ledger: roundMoney(ledger),
+        });
+      }
+    }
+    mismatches.sort((a, b) => Math.abs(b.ledger - b.stored) - Math.abs(a.ledger - a.stored));
+    res.json({
+      lines: items.length,
+      covered,
+      mismatchCount: mismatches.length,
+      mismatches: mismatches.slice(0, 40),
+      storedValue: roundMoney(storedValue),
+      ledgerValue: roundMoney(ledgerValue),
+      note: 'Only lines whose purchases are on the movement ledger can be rebuilt; a sheet upload before 18 Nov left no purchase row.',
+    });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.post('/api/lubricant/dips', authenticate, authorize('Transport Manager', 'Platform Admin'), async (req: any, res) => {
+  const fuelType = String(req.body?.fuelType || '').trim();
+  const dip = Number(req.body?.dipQuantity);
+  if (!LUBRICANT_TYPES.includes(fuelType)) return res.status(400).json({ error: 'fuelType must be Diesel or Gas' });
+  if (!Number.isFinite(dip) || dip < 0) {
+    return res.status(400).json({ error: 'dipQuantity is the litres on the stick — zero or more.' });
+  }
+  const measuredBy = String(req.body?.measuredBy || '').trim() || actingUser(req);
+  // A READING OF ZERO IS A MIS-ENTRY, NOT A LOSS (owner word, 20 Nov 2026). On
+  // 20 Nov a "0" was typed against a book of 24,084 L: the whole tank was booked
+  // as a ₦42,147,000 fuel loss and the stock was set to nothing, so the cost
+  // boards carried a 43-million error nobody could trace. A tank that is full on
+  // the book and empty on the stick is a slip of the finger, so it is refused —
+  // unless the caller says the tank really is empty.
+  const held: any = await prisma.lubricantStock.findUnique({ where: { fuelType } });
+  const bookNow = Number(held?.quantity ?? 0);
+  if (dip === 0 && bookNow > 0 && req.body?.confirmEmpty !== true) {
+    return res.status(400).json({
+      error: 'A dip of 0 against a book of ' + bookNow.toLocaleString() + ' ' + lubricantUnit(fuelType) +
+        ' would book the whole tank as a loss. Type the litres actually on the stick — send confirmEmpty: true only if the tank really is empty.',
+    });
+  }
+  try {
+    const result = await prisma.$transaction(async (tx) => {
+      const stock: any = await tx.lubricantStock.upsert({
+        where: { fuelType },
+        update: {},
+        create: lubricantTankSeed(fuelType),
+      });
+      const book = Number(stock.quantity ?? 0);
+      const wac = Number(stock.wac ?? 0);
+      const variance = Math.round((dip - book) * 100) / 100;
+      const row = await tx.lubricantDip.create({
+        data: {
+          fuelType,
+          bookQuantity: book,
+          dipQuantity: dip,
+          variance,
+          unitWac: wac,
+          varianceValue: roundMoney(variance * wac),
+          measuredBy,
+          note: String(req.body?.note || '').trim() || null,
+        },
+      });
+      // The stick is the truth the tank is reconciled to; the difference is now
+      // on the record rather than quietly carried forward in the book.
+      //
+      // A SHORT TANK IS A LOSS, NOT A SMALLER TANK (18 Nov 2026). The dip moved
+      // the quantity, which quietly shrank the asset: 415 litres could vanish
+      // and Total Cost never carried the ₦726,000. The shortfall is booked as an
+      // Other expense in the same transaction, so the wall's Other line and
+      // Accounts' indirect show the money instead of the tank just being worth
+      // less. An excess is not income and is left on the dip record only.
+      if (variance < 0 && wac > 0) {
+        await tx.expense.create({
+          data: {
+            requester: measuredBy,
+            department: 'Fuel & Lubricant',
+            type: 'Other',
+            category: 'Fuel Loss',
+            amount: roundMoney(Math.abs(variance) * wac),
+            description: fuelType + ' dip short by ' + Math.abs(variance).toLocaleString() + ' ' +
+              lubricantUnit(fuelType) + ' against a book of ' + book.toLocaleString() +
+              ' — valued at the tank blend.',
+            status: 'Approved',
+          },
+        });
+      }
+      const updated = await tx.lubricantStock.update({ where: { fuelType }, data: { quantity: dip } });
+      return { row, stock: updated, book };
+    });
+    const row = result.row;
+    const unit = lubricantUnit(fuelType);
+    try {
+      const missing = Number(row.variance) < 0;
+      await notify(
+        'Lubricant',
+        fuelType + ' tank dip — ' + (missing ? Math.abs(Number(row.variance)).toLocaleString() + ' ' + unit + ' missing'
+          : Number(row.variance) > 0 ? '+' + Number(row.variance).toLocaleString() + ' ' + unit + ' over'
+          : 'tank matches the book'),
+        'Book ' + Number(row.bookQuantity).toLocaleString() + ' · dip ' + Number(row.dipQuantity).toLocaleString() +
+          unit + (Number(row.varianceValue) !== 0 && Number(row.unitWac) > 0
+            ? ' · valued at ₦' + Math.abs(Number(row.varianceValue)).toLocaleString() + ' at the blend'
+            : '') + ' · measured by ' + measuredBy,
+        missing ? 'warning' : 'info',
+        'Transport Manager,Platform Admin,Fleet Director',
+        { module: 'Fuel & Lubricant', eventKey: 'fuel.dip', refId: row.id, refLabel: fuelType + ' dip' },
+      );
+    } catch (_) { /* notification must never fail the dip */ }
+    const seesMoney = userSeesFuelCost(req);
+    const stock: any = { ...result.stock };
+    if (!seesMoney) delete stock.wac;
+    res.status(201).json({ ...(seesMoney ? row : stripDipMoney(row)), stock });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- PARTNER FUEL STATEMENT ----------------------------------------------
+/*
+ * THE BLEND HAS TO BE DEFENSIBLE TO THE PARTNER, NOT JUST TO THE DESK
+ * (18 Nov 2026). A partner draw is charged the blend at the moment it pours and
+ * the row keeps that figure, but nothing ever added the rows up for the partner.
+ * This is the invoice: every draw in the period with the price it was actually
+ * charged, the litres and the money, then what is still owed — Unpaid and
+ * Credit — aged by how long it has sat.
+ */
+/**
+ * QUOTE vs INVOICE (18 Nov 2026).
+ *
+ * The Transport Manager approves a price per unit; the vendor's delivery note
+ * carries another. Nothing compared the two, so the one control that decides
+ * whether a supplier honoured its own quote was missing. Every received PO whose
+ * invoice price differs from the approved price is listed, with the money it
+ * cost on the quantity actually delivered.
+ */
+app.get('/api/procurement/variance', authenticate, authorize('Transport Manager', 'Platform Admin', 'Head of Procurement', 'Head of Inventory', ...PROCUREMENT_ROLES), async (_req, res) => {
+  try {
+    const rows = await prisma.procurementRequest.findMany({
+      where: { status: { in: ['Procured', 'Received', 'Delivered', 'Completed'] } },
+      orderBy: { updatedAt: 'desc' },
+      take: 400,
+    });
+    const findings: any[] = [];
+    let totalVariance = 0;
+    for (const row of rows as any[]) {
+      const quoted = Number(row.unitPrice ?? 0) || 0;
+      const invoiced = Number(row.receivedUnitCost ?? 0) || 0;
+      if (!(quoted > 0) || !(invoiced > 0)) continue;
+      const delta = invoiced - quoted;
+      if (Math.abs(delta) < 0.01) continue;
+      const qty = Number(row.receivedQuantity ?? row.quantity ?? 0) || 0;
+      const money = Math.round(delta * qty * 100) / 100;
+      totalVariance += money;
+      findings.push({
+        id: row.id,
+        part: row.partName || row.sku || row.id,
+        vendor: row.vendor || '',
+        quantity: qty,
+        quoted: roundMoney(quoted),
+        invoiced: roundMoney(invoiced),
+        pct: Math.round((delta / quoted) * 1000) / 10,
+        money,
+        receivedAt: row.receivedAt ?? row.updatedAt ?? null,
+      });
+    }
+    findings.sort((a, b) => Math.abs(b.money) - Math.abs(a.money));
+    res.json({ received: rows.length, count: findings.length, totalVariance: roundMoney(totalVariance), rows: findings.slice(0, 40) });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+app.get('/api/fuel-requests/statement', authenticate, authorize('Transport Manager', 'Platform Admin', 'Accounts', 'Lubricant Manager'), async (req: any, res) => {
+  try {
+    const company = String(req.query.company || '').trim();
+    if (!company) return res.status(400).json({ error: 'company is the partner the statement is for — pick one.' });
+    const now = new Date();
+    const fromRaw = req.query.from ? new Date(String(req.query.from)) : new Date(now.getFullYear(), now.getMonth(), 1);
+    const toRaw = req.query.to ? new Date(String(req.query.to)) : now;
+    if (!Number.isFinite(fromRaw.getTime()) || !Number.isFinite(toRaw.getTime())) {
+      return res.status(400).json({ error: 'from and to must be dates.' });
+    }
+    const rows = await prisma.fuelRequest.findMany({
+      where: {
+        requestedFor: { equals: company, mode: 'insensitive' },
+        status: 'Dispensed',
+        dispensedAt: { gte: fromRaw, lte: toRaw },
+      },
+      orderBy: { dispensedAt: 'asc' },
+    });
+    const day = 86_400_000;
+    let litres = 0, amount = 0, paid = 0, unpaid = 0, credit = 0;
+    // What the litres on this statement COST the tank, so the margin is a figure
+    // the Transport Manager can defend when the partner asks for a discount.
+    let costTotal = 0;
+    // Draws dispensed before the blend existed carry no cost. Their margin is
+    // unknown, not the whole amount — counting it would invent ₦73M of margin.
+    let unknownCost = 0;
+    // Only the draws that carry a cost can contribute a margin — a margin over
+    // half a statement is a worse answer than no margin at all.
+    let knownAmount = 0;
+    const ageing = [
+      { bucket: '0–30 days', amount: 0, count: 0 },
+      { bucket: '31–60 days', amount: 0, count: 0 },
+      { bucket: '60+ days', amount: 0, count: 0 },
+    ];
+    const lines = rows.map((r: any) => {
+      const qty = Number(r.quantity ?? 0);
+      const money = Number(r.amount ?? 0);
+      const costKnown = Number((r as any).unitCost ?? 0) > 0;
+      const costOf = costKnown ? qty * Number((r as any).unitCost) : 0;
+      litres += qty;
+      amount += money;
+      if (costKnown) {
+        costTotal += costOf;
+        knownAmount += money;
+      } else unknownCost += 1;
+      const state = String(r.paymentStatus ?? 'Unpaid');
+      if (state === 'Paid') paid += money;
+      else if (state === 'Credit') credit += money;
+      else unpaid += money;
+      if (state !== 'Paid') {
+        const at = r.dispensedAt ? new Date(r.dispensedAt).getTime() : new Date(r.createdAt).getTime();
+        const days = Math.max(0, Math.floor((now.getTime() - at) / day));
+        const idx = days <= 30 ? 0 : days <= 60 ? 1 : 2;
+        ageing[idx].amount += money;
+        ageing[idx].count += 1;
+      }
+      return {
+        id: r.id,
+        reference: r.reference,
+        dispensedAt: r.dispensedAt ?? r.createdAt,
+        fuelType: r.fuelType,
+        quantity: qty,
+        unitPrice: Number(r.unitPrice ?? 0),
+        // Cost and margin per draw: a sale billed at the standing price against
+        // the tank's blend, or our own truck passing through at cost.
+        unitCost: costKnown ? Number((r as any).unitCost) : null,
+        cost: costKnown ? roundMoney(costOf) : null,
+        margin: costKnown ? roundMoney(money - costOf) : null,
+        amount: money,
+        paymentStatus: state,
+        paymentRef: r.paymentRef ?? null,
+        plateNumber: r.plateNumber ?? null,
+        source: r.source,
+      };
+    });
+    res.json({
+      company,
+      from: fromRaw.toISOString(),
+      to: toRaw.toISOString(),
+      lines,
+      totals: {
+        draws: lines.length,
+        litres: Math.round(litres * 100) / 100,
+        amount: Math.round(amount * 100) / 100,
+        paid: Math.round(paid * 100) / 100,
+        unpaid: Math.round(unpaid * 100) / 100,
+        // Cost of the same litres and what the sales earned: a partner
+        // billed at the standing price against the tank's blend.
+        cost: roundMoney(costTotal),
+        margin: roundMoney(knownAmount - costTotal),
+        unknownCost,
+        valuedDraws: rows.length - unknownCost,
+        outstanding: Math.round((unpaid + credit) * 100) / 100,
+      },
+      ageing: ageing.map((a) => ({ ...a, amount: Math.round(a.amount * 100) / 100 })),
+    });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
+});
+
+// ---- WHAT THE COMPANY IS HOLDING -----------------------------------------
+/*
+ * Tank + shelf is the largest working capital the business carries, and neither
+ * figure reached the executive wall. One read, for the seats that already see
+ * cost, so the wall does not have to borrow the tank's blend from a payload that
+ * deliberately hides it from everyone else.
+ */
+app.get('/api/wall/assets', authenticate, authorize('Fleet Director', 'Transport Manager', 'Platform Admin', 'Accounts', 'Fleet Operations'), async (_req, res) => {
+  try {
+    const stocks = await prisma.lubricantStock.findMany();
+    const items = await prisma.inventoryItem.findMany({ select: { stock: true, unitCost: true, currentWac: true } });
+    const tanks = stocks.map((s: any) => ({
+      fuelType: s.fuelType,
+      quantity: Number(s.quantity ?? 0),
+      wac: Number(s.wac ?? 0),
+      value: roundMoney(Number(s.quantity ?? 0) * Number(s.wac ?? 0)),
+      unit: lubricantUnit(s.fuelType),
+    }));
+    let storeValue = 0;
+    let unpricedLines = 0;
+    for (const item of items) {
+      const onShelf = Math.max(0, Number(item.stock ?? 0));
+      if (onShelf <= 0) continue;
+      const cost = Number((item as any).currentWac ?? 0) || Number(item.unitCost ?? 0);
+      if (!(cost > 0)) unpricedLines += 1;
+      storeValue += onShelf * cost;
+    }
+    const tankValue = roundMoney(tanks.reduce((sum, tank) => sum + tank.value, 0));
+    res.json({
+      tanks,
+      tankValue,
+      storeValue: roundMoney(storeValue),
+      storeLines: items.length,
+      unpricedLines,
+      total: roundMoney(tankValue + storeValue),
+    });
+  } catch (e: any) {
+    res.status(500).json({ error: e.message });
+  }
 });
 
 const PORT = process.env.PORT || 3001;

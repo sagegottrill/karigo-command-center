@@ -22,7 +22,7 @@ import {
 } from "@/lib/fleetopsx/display-dates";
 import { tripLoadingSites } from "@/lib/fleetopsx/tracking-ops";
 import { completeTripReturn } from "@/lib/fleetopsx/return-trip";
-import { dispatchSearchText, matchesQuery } from "@/lib/fleetopsx/search-match";
+import { dispatchSearchText, matchesFields } from "@/lib/fleetopsx/search-match";
 import {
   daysToReturnDate,
   estimateAnchor,
@@ -389,8 +389,25 @@ function FleetDispatchRequests() {
     // The STATUS WORD the row displays is searched too, not the stored one: the
     // pill says "Declined" while the record says "Stopped", so typing "declined"
     // used to find nothing on a table full of declined rows.
-    const hay = `${dispatchId(t)} ${displayRequestId(t)} ${dispatchSearchText(t)} ${displayCapFromTrip(t)} ${displayPlateFromTrip(t)} ${fleetTruckTypeOf(t)} ${fleetStatusOf(t)} ${headLabel(t, heads)} ${driver?.name ?? ""} ${driver?.phone ?? ""}`;
-    return matchesQuery(hay, query);
+    // A TYPED TRUCK NUMBER MEANS THAT TRUCK (owner word, 24 Nov 2026). One
+    // glued string let a code match inside a longer one (P092 inside SP0924) or
+    // across the join between two fields, so a different truck's dispatch could
+    // come back. Each field is compared on its own now.
+    return matchesFields(
+      [
+        dispatchId(t),
+        displayRequestId(t),
+        dispatchSearchText(t),
+        displayCapFromTrip(t),
+        displayPlateFromTrip(t),
+        fleetTruckTypeOf(t),
+        fleetStatusOf(t),
+        headLabel(t, heads),
+        driver?.name,
+        driver?.phone,
+      ],
+      query,
+    );
   });
 
   // An empty table must say whether the search or a filter hid the rows.
@@ -405,7 +422,7 @@ function FleetDispatchRequests() {
   const exportCSV = () => {
     // Same order as the table, so the file reconciles with the screen row for row.
     const header =
-      "Date Approved,Customer,Driver,Truck Head,Truck Type,Loading Point,Drop-off Location,Date Requested,Estimated Time of Return,Trip Duration,Status,Dispatch ID";
+      "Date Approved,Customer,Driver,Truck Head,Truck Type,Loading Point,Drop-off Location,Date Sent to TM,Estimated Time of Return,Trip Duration,Status,Dispatch ID";
     const csv = filtered
       .map((t) => {
         const driver = t.driverId ? driverById.get(t.driverId) : undefined;
@@ -420,7 +437,7 @@ function FleetDispatchRequests() {
           fleetTruckTypeOf(t),
           tripLoadingSites(t).join(", ") || "",
           t.dropoff,
-          formatDateTimeStamp(t.createdAt),
+          sentToTm(t),
           t.estimatedDate ? formatTableDate(t.estimatedDate) : "",
           formatTripDuration(t.estimatedDays) || "",
           fleetStatusOf(t),
@@ -802,7 +819,7 @@ function FleetDispatchRequests() {
                   {/* Phone cards follow the table's order: the date leads the card
                       and the dispatch ID closes it. */}
                   <span className="text-[14px] font-semibold tracking-[0.4px] text-[#303D50]">
-                    {formatDateTimeStamp(trip.createdAt)}
+                    {sentToTm(trip)}
                   </span>
                   <div className="flex items-center gap-2">
                     <StatusPill status={fleetStatusOf(trip)} />
@@ -892,8 +909,9 @@ function FleetDispatchRequests() {
                       : formatDateTimeStamp(trip.dispatchedAt)
                   }
                 />
-                {/* Date Requested reads after Date Approved, like the table. */}
-                <MetaRow label="Date Requested:" value={formatDateTimeStamp(trip.createdAt)} />
+                {/* The TM's clock, after Date Approved like the table: when Fleet
+                    Ops SENT it to him, not when the row was first typed. */}
+                <MetaRow label="Date Sent to TM:" value={sentToTm(trip)} />
                 <MetaRow
                   label="Estimated Time of Return:"
                   value={trip.estimatedDate ? formatTableDate(trip.estimatedDate) : ""}
@@ -1025,7 +1043,7 @@ function FleetDispatchRequests() {
                   Drop-off Location
                 </span>
                 <span className="text-[16px] font-semibold tracking-[0.4px] text-[#1B2432]">
-                  Date Requested
+                  Date Sent to TM
                 </span>
                 {/* The date the TM is working to — his own estimate of when the
                     truck is due back, until the gate stamp records the real
@@ -1081,7 +1099,7 @@ function FleetDispatchRequests() {
                     <span className="truncate capitalize text-[14px] tracking-[0.4px] text-[#5C6470]">
                       {trip.dropoff}
                     </span>
-                    <DateCell value={trip.createdAt} />
+                                          <DateCell value={trip.tmRequestedAt ?? trip.createdAt} />
                     <span className="truncate text-[14px] tracking-[0.4px] text-[#5C6470]">
                       {trip.estimatedDate ? formatTableDate(trip.estimatedDate) : "—"}
                       {formatTripDuration(trip.estimatedDays) ? (
@@ -1464,6 +1482,18 @@ function FleetDispatchRequests() {
 }
 
 /** Two-line date cell: date on top, time under it — never truncated. */
+/**
+ * WHEN FLEET OPS SENT IT — the date the Transport Manager actually works from.
+ *
+ * `createdAt` answers "when was this row first typed", which may be long before
+ * the request reached his desk (Fleet Ops builds a dispatch, then sends it).
+ * Every arrival in his queue stamps `tmRequestedAt`; older rows that predate
+ * the stamp fall back to their creation time rather than showing a blank.
+ */
+function sentToTm(trip: Trip): string {
+  return formatDateTimeStamp(trip.tmRequestedAt ?? trip.createdAt);
+}
+
 function DateCell({ value }: { value?: string | null }) {
   const { date, time } = formatDateLines(value);
   return (

@@ -1,5 +1,5 @@
 import { createFileRoute } from "@tanstack/react-router";
-import { ArrowLeft, ChevronLeft, ChevronRight, Download, Printer, Search } from "lucide-react";
+import { ArrowLeft, ChevronLeft, ChevronRight, Download, Search } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { FigmaEmptyState, FigmaLoadingState } from "@/components/fleetopsx/figma-empty-state";
@@ -19,6 +19,14 @@ import {
 } from "@/components/fleetopsx/eng-requests";
 import { ExportMenu } from "@/components/fleetopsx/export-menu";
 import {
+  DecisionButtons,
+  FuelDrawCard,
+  FuelReviewDialog,
+  engineeringDraws,
+  printRequestSlip,
+  qtyChipLabel,
+} from "@/components/fleetopsx/fuel-draws";
+import {
   authService,
   engineeringService,
   fleetService,
@@ -27,14 +35,24 @@ import {
   lubricantService,
 } from "@/lib/fleetopsx/services";
 import { liveListFuelRequests, liveSetFuelRequestStatus } from "@/lib/fleetopsx/live-api";
-import { fuelBadge, groupRequisitions, type RequestGroup } from "@/lib/fleetopsx/request-status";
 import {
+  hoeReviewableFuel,
+  fuelBadge,
+  groupRequisitions,
+  tmAuthorizableFuel,
+  type RequestGroup,
+} from "@/lib/fleetopsx/request-status";
+import { REQUEST_AUTHORIZE_ROLES,
   indexWorkOrdersByTruck,
-  isEngineeringManager,
+  // ONE RULE FOR WHO AUTHORIZES — shared with the API's canAuthorizeRequest.
+  rolesCanAuthorizeRequests,
+  // ONE RULE FOR WHO REVIEWS — shared with the API's isEngineeringReviewer.
+  rolesCanReviewEngineering,
   rolesCanInspectTrucks,
   rolesCanRaiseRequests,
   rolesCanWorkOnTrucks,
   truckLabel,
+  truckRefLabel,
 } from "@/lib/fleetopsx/engineering-helpers";
 import type {
   FuelRequest,
@@ -45,6 +63,23 @@ import type {
   WorkOrder,
 } from "@/lib/fleetopsx/types";
 import { cn } from "@/lib/utils";
+import { formatDateLines, formatTableDate } from "@/lib/fleetopsx/display-dates";
+
+/**
+ * WHEN IT HAPPENED, BESIDE WHO DID IT (owner word, 25 Nov 2026: "Requested by
+ * and Approved by can you include the date and time by the side of the name").
+ *
+ * A name alone cannot answer the only two questions a queue asks — how long has
+ * this been sitting, and when was it signed off. The stamp follows its name and
+ * stays quiet when the record carries no time: " · 24 Nov 2026 14:32", or "".
+ */
+const stampBeside = (value?: string | null) => {
+  if (!value) return "";
+  const day = formatTableDate(value);
+  if (day === "\u2014") return "";
+  return ` \u00b7 ${day} ${formatDateLines(value).time}`;
+};
+import { ReturnedNote } from "@/components/fleetopsx/returned-note";
 
 /**
  * THE ENGINEERING PAGE — ONE BOARD, THE MERGED HUB.
@@ -79,7 +114,6 @@ export const Route = createFileRoute("/workspace/app/engineering-requests")({
   component: EngineeringRequestsPage,
 });
 
-type Tab = "parts" | "lubricant";
 type Section = "requests" | "checkup" | "queue" | "log";
 
 const tailLabel = (t: TruckTail) => (t.registration ? `${t.number} (${t.registration})` : t.number);
@@ -114,7 +148,6 @@ function downloadCsv(name: string, rows: string[][]) {
 }
 
 function EngineeringRequestsPage() {
-  const [tab, setTab] = useState<Tab>("parts");
   const [reportView, setReportView] = useState(false);
   const [loading, setLoading] = useState(true);
   const [heads, setHeads] = useState<TruckHead[]>([]);
@@ -126,6 +159,8 @@ function EngineeringRequestsPage() {
   /** Bulk-tank standing levels, keyed "Diesel" | "Gas" — the lubricant rows' stock figure. */
   const [lubStock, setLubStock] = useState<Record<string, number>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
+  /** The tank draw open in the review dialog — the HOE's only way to decide one. */
+  const [reviewFuel, setReviewFuel] = useState<FuelRequest | null>(null);
   /** The line currently being received by the workshop (one at a time). */
   const [receivingId, setReceivingId] = useState<string | null>(null);
   const [partsForm, setPartsForm] = useState(false);
@@ -148,9 +183,8 @@ function EngineeringRequestsPage() {
   const [completingBusy, setCompletingBusy] = useState(false);
 
   const me = authService.getCurrentUser()?.name || "Transport Manager";
-  const canTM = authService
-    .getRoles()
-    .some((r: string) => ["Transport Manager", "Platform Admin"].includes(r));
+  // The authorizing desk, from the shared rule — not a list retyped here.
+  const canTM = rolesCanAuthorizeRequests();
   // Inspecting a returning truck is the workshop's work, not oversight's: the
   // Transport Manager reads the verdict, he does not walk the yard.
   const canInspect = rolesCanInspectTrucks();
@@ -159,15 +193,19 @@ function EngineeringRequestsPage() {
   // The HOE approval desk belongs to the Engineering Manager's account. The
   // workshop role keeps its raise/inspect work; the Platform Admin reads the
   // whole department as supervisor, so it decides everywhere.
-  const canHoe = isEngineeringManager() || canTM;
+  // ENGINEERING REVIEWS WHAT ENGINEERING RAISED (owner word, 17 Nov 2026).
+  // The Transport Manager was included here, so his own board offered the
+  // department's "Review Request" — one hand clearing the ask and authorising
+  // it. He keeps the authorization; the review stays with the Head of
+  // Engineering, and his cards show the grey Authorize until that clears.
+  const canHoe = rolesCanReviewEngineering();
   /**
    * TWO SIDES, TWO CONTROLS. The department closes the repair; the Transport
    * Manager releases the truck. Neither desk does the other's act — the same
-   * record simply carries both facts. `canSignOff` here is the department's
-   * management seat for the reason/expected-resolution fields.
+   * record simply carries both facts. `canSignOff` is the same management seat
+   * that reviews: the department's managers, plus the platform owner.
    */
-  const canSignOff =
-    isEngineeringManager() || authService.getRoles().some((r: string) => r === "Platform Admin");
+  const canSignOff = canHoe;
   const canOverride = canTM;
   /**
    * TWO CONTROLS ON THE SAME RECORD — one per side of the business.
@@ -189,9 +227,27 @@ function EngineeringRequestsPage() {
       "Platform Admin",
     ].includes(r),
   );
-  const canRelease = heldSeats.some((r: string) =>
-    ["Transport Manager", "Platform Admin"].includes(r),
+  /**
+   * The Head of Engineering runs the workshop: he reads every truck standing in
+   * it, sets how long it will take, and may hand it back to the road himself.
+   * The Transport Manager keeps the same seat, so both can release.
+   */
+  const isHeadOfEngineering = heldSeats.some((r: string) => r === "Head of Engineering");
+  const canRelease = heldSeats.some(
+    (r: string) => REQUEST_AUTHORIZE_ROLES.includes(r) || r === "Head of Engineering",
   );
+  /** The one action on a grounded truck: free it. Both desks press the same word. */
+  const canMakeAvailable = canRelease || canFinishRepair;
+  /**
+   * WHO SIGNS FOR A PART.
+   *
+   * Receiving is the workshop's own signature — the hands that will fit the
+   * part. The Transport Manager reads the store's handover and releases the
+   * truck; he does not acknowledge stock on the department's behalf (owner
+   * word, 20 Nov 2026: "he is not suppose to receive items"). Same list the
+   * API's receive route admits, so the button and the server agree.
+   */
+  const canReceive = rolesCanWorkOnTrucks();
 
   const refresh = useCallback(async () => {
     const [headsRows, tailsRows, store, reqs, wos, overview] = await Promise.all([
@@ -270,12 +326,18 @@ function EngineeringRequestsPage() {
   );
 
   const groups = useMemo(() => groupRequisitions(requisitions), [requisitions]);
+  /**
+   * THE TANK DRAWS STILL IN THE LOOP — not only the workshop's. A draw the
+   * store raises for diesel and a draw a PARTNER raises in their own portal
+   * reach the same word (the Transport Manager's) and the same desk, so they
+   * belong on the same board as the engineering ones.
+   */
   const engFuel = useMemo(
-    () =>
-      fuel
-        .filter((f) => f.source === "Internal Use" && f.targetType)
-        .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))),
-    [fuel],
+    // THE ONE RULE (shared with the other engineering board): a draw leaves the
+    // moment it is authorized, and one waiting on Engineering is not the TM's
+    // yet. Only the two stages that still need a word are listed.
+    () => engineeringDraws(fuel, canHoe),
+    [fuel, canHoe],
   );
 
 
@@ -293,10 +355,13 @@ function EngineeringRequestsPage() {
       groups.filter(
         (g) =>
           g.stage === "Awaiting Admin Approval" ||
-          (canHoe && g.stage === "Awaiting HOE Review") ||
+          // A request waiting on the Head of Engineering is still on the
+          // workshop's board: the floor that raised it tracks it, and only that
+          // floor may correct or withdraw it before it is decided.
+          g.stage === "Awaiting HOE Review" ||
           g.lines.some((l) => l.status === "Pending"),
       ),
-    [groups, canHoe],
+    [groups],
   );
   const pendingLube = useMemo(
     () => engFuel.filter((f) => f.status === "HOE Approved" || f.status === "Requested"),
@@ -309,7 +374,18 @@ function EngineeringRequestsPage() {
     (g: RequestGroup) => g.lines.length > 0 && g.lines.every((l) => isOilItem(itemById(l.itemId))),
     [isOilItem, itemById],
   );
-  const boardLubeGroups = useMemo(() => groups.filter(oilGroup), [groups, oilGroup]);
+  /**
+   * ONLY THE OIL ASKS STILL IN FLIGHT (owner word, 17 Nov 2026: "after approval
+   * this does not go out"). This used to be every oil group the store had ever
+   * handled — released ones included — so a request the store had already
+   * issued sat on the approval board wearing a live green Authorize button, and
+   * pressing it changed nothing because the ticket was closed. Same rule as the
+   * Parts tab: the board carries queued asks, not history.
+   */
+  const boardLubeGroups = useMemo(
+    () => pendingParts.filter(oilGroup),
+    [pendingParts, oilGroup],
+  );
   const boardParts = useMemo(
     () => pendingParts.filter((g) => !oilGroup(g)),
     [pendingParts, oilGroup],
@@ -358,18 +434,22 @@ function EngineeringRequestsPage() {
     }
   };
 
-  const decideFuel = async (r: FuelRequest, approve: boolean, hoe: boolean) => {
+  /**
+   * @param reason the review dialog's typed decline reason. A decline from
+   *   anywhere else still asks for one — no draw is closed without a why.
+   */
+  const decideFuel = async (r: FuelRequest, approve: boolean, hoe: boolean, reason?: string) => {
     setBusyId(r.id);
     try {
       if (hoe) {
-        const reason = approve
+        const why = approve
           ? ""
-          : (window.prompt(`Why is ${r.reference} declined? Attached to the record.`) ?? "").trim();
-        if (!approve && !reason) {
+          : (reason ?? window.prompt(`Why is ${r.reference} declined? Attached to the record.`) ?? "").trim();
+        if (!approve && !why) {
           setBusyId(null);
-          return;
+          return false;
         }
-        await inventoryService.hoeReviewFuelRequest(r.id, approve, reason);
+        await inventoryService.hoeReviewFuelRequest(r.id, approve, why);
         toast.success(
           approve ? `${r.reference} validated — sent to the TM desk.` : `${r.reference} declined.`,
         );
@@ -381,9 +461,22 @@ function EngineeringRequestsPage() {
             : `${r.reference} declined.`,
         );
       }
-      await refresh();
+      /*
+       * THE BOARD CATCHES UP BEHIND THE DIALOG (18 Nov 2026).
+       *
+       * This used to `await refresh()` — eight endpoints, one of them serialised
+       * after the rest — BEFORE the caller was allowed to close the review
+       * dialog. The server had already recorded the decision, yet the modal sat
+       * on "Validating…" for the whole re-read; worse, if that re-read failed
+       * this returned false, so the dialog stayed open and the toast said the
+       * decision was not saved when it had been. Close on the server's answer,
+       * let the board re-read behind it.
+       */
+      void refresh().catch(() => {});
+      return true;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "The decision was not saved.");
+      return false;
     } finally {
       setBusyId(null);
     }
@@ -515,6 +608,7 @@ function EngineeringRequestsPage() {
     asset: CheckAsset,
     notes: string,
     mode: "repair" | "release" | "override" = "repair",
+    details?: { odometer: string; diagnosis: string; actionTaken: string },
   ) => {
     setCompletingBusy(true);
     try {
@@ -539,7 +633,18 @@ function EngineeringRequestsPage() {
       // would leave the yard on the road with the desk still thinking it is
       // grounded.
       if (job && job.status !== "Completed") {
-        if (notes && !override) await engineeringService.updateWorkOrder(job.id, { notes }).catch(() => null);
+        if (!override) {
+          // The record the log prints, written on the way to closing the job:
+          // mileage, what the mechanic found, and what he did about it.
+          const patch: Record<string, unknown> = {};
+          if (notes) patch.notes = notes;
+          const odo = Math.trunc(Number(details?.odometer));
+          if (Number.isFinite(odo) && odo > 0) patch.odometer = odo;
+          if (details?.diagnosis?.trim()) patch.diagnosis = details.diagnosis.trim();
+          if (details?.actionTaken?.trim()) patch.actionTaken = details.actionTaken.trim();
+          if (Object.keys(patch).length)
+            await engineeringService.updateWorkOrder(job.id, patch).catch(() => null);
+        }
         await engineeringService.complete(
           job.id,
           undefined,
@@ -569,7 +674,12 @@ function EngineeringRequestsPage() {
             inspectedBy: me,
             severity: "",
             mechanic: "",
-          })
+            ...(Number(details?.odometer) > 0
+              ? { odometer: Math.trunc(Number(details?.odometer)) }
+              : {}),
+            ...(details?.diagnosis?.trim() ? { diagnosis: details.diagnosis.trim() } : {}),
+            ...(details?.actionTaken?.trim() ? { actionTaken: details.actionTaken.trim() } : {}),
+          } as any)
           .catch(() => null);
       }
       // THE HANDSHAKE. The department's act stops at "the repair is finished";
@@ -648,22 +758,47 @@ function EngineeringRequestsPage() {
    *  JSX block so the section nav can show it first. */
   const authorizationBoard = (
     <EngineeringRequestsBoard
-      tab={tab}
-      setTab={setTab}
       boardParts={boardParts}
       boardLubeGroups={boardLubeGroups}
       engineFuel={engFuel}
+      onReviewFuel={setReviewFuel}
       items={items}
+      heads={heads}
       busyId={busyId}
       onRejectGroup={rejectGroup}
       onApproveGroup={approveGroup}
-      // Correcting the ask is the authorizing desk's own work — the workshop
-      // writes it, this desk fixes a wrong part or count rather than bouncing
-      // the ticket back to the floor to raise it again.
-      onEditGroup={canTM ? (g) => setEditingGroup(g) : undefined}
+      /**
+       * WHO MAY OPEN A REQUEST FOR CORRECTION.
+       *
+       * The workshop corrects the ask it wrote (a wrong part, count or truck);
+       * the authorizing desk corrects any ticket rather than bouncing it back to
+       * the floor. The dialog also carries the withdrawal, so the same rule
+       * covers "raised in error — delete it".
+       */
+      onEditGroup={
+        canTM || canHoe
+          ? (g) => setEditingGroup(g)
+          : rolesCanRaiseRequests()
+              ? (g) => {
+                  if (g.requestedBy && me && g.requestedBy !== me) {
+                    toast.error(
+                      `${g.key} was raised by ${g.requestedBy} — only they can change or delete it.`,
+                    );
+                    return;
+                  }
+                  setEditingGroup(g);
+                }
+              : undefined
+      }
       // The Head of Engineering reviews the request where it sits on the board,
       // not on a tab of its own.
       onReviewGroup={canHoe ? (g) => setHoeReviewing(g) : undefined}
+      canReviewHoe={canHoe}
+      // THE AUTHORIZING DESK IS THE TRANSPORT MANAGER'S. Maintenance raises a
+      // request and tracks it; it does not sign its own ask. Without this the
+      // workshop and the HOE seat both saw a green "Authorize Part Approval"
+      // on their own request.
+      canAuthorize={canTM}
       onDecideFuel={decideFuel}
       stockOf={stockOf}
       itemById={itemById}
@@ -673,7 +808,11 @@ function EngineeringRequestsPage() {
 
 
   /* ================================ hub sections ============================== */
-  const hubCheckup = (
+  // Only the section on screen is built. Every hub section used to be built on
+  // EVERY render — 33 maintenance cards, their part lookups and the whole repair
+  // log — so opening a dialog (one state change) paid for all of them first.
+  const hubCheckup =
+    section !== "checkup" || isHeadOfEngineering ? null : (
     <div className="rounded-[10px] border border-[#E2E5E9] bg-white p-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -732,7 +871,8 @@ function EngineeringRequestsPage() {
     </div>
   );
 
-  const hubQueue = (
+  const hubQueue =
+    section !== "queue" ? null : (
     <div className="rounded-[10px] border border-[#E2E5E9] bg-white p-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
@@ -808,6 +948,15 @@ function EngineeringRequestsPage() {
                     ({awaiting.length} awaiting approval)
                   </p>
                 ) : null}
+                {/*
+                 * THE HANDOVER IS READ HERE, SIGNED IN THE WORKSHOP.
+                 *
+                 * One desk held both ends of the chain: the TM read the store's
+                 * delivery and then acknowledged it himself, so the workshop's
+                 * signature was never anyone's but his. The line now says whose
+                 * receipt it waits on, and only the workshop's seats get the
+                 * button.
+                 */}
                 {inTransit.map((p) => (
                   <div
                     key={p.id}
@@ -815,89 +964,75 @@ function EngineeringRequestsPage() {
                   >
                     <p className="text-[12px] text-[#344256]">
                       Delivered by the store:{" "}
-                      <span className="font-medium">{p.part}</span> ×{p.releasedQty ?? p.quantity} —
-                      awaiting your receipt
+                      <span className="font-medium">{p.part}</span> ×{p.releasedQty ?? p.quantity} —{" "}
+                      {canReceive ? "awaiting your receipt" : "awaiting the workshop's receipt"}
                     </p>
-                    <button
-                      type="button"
-                      disabled={receivingId === p.id}
-                      onClick={() => void receivePart(p)}
-                      className="h-8 rounded bg-[#1B2432] px-3 text-[12.5px] font-medium text-white hover:bg-[#2a3547] disabled:opacity-50"
-                    >
-                      {receivingId === p.id ? "Receiving…" : "Receive"}
-                    </button>
+                    {canReceive ? (
+                      <button
+                        type="button"
+                        disabled={receivingId === p.id}
+                        onClick={() => void receivePart(p)}
+                        className="h-8 rounded bg-[#1B2432] px-3 text-[12.5px] font-medium text-white hover:bg-[#2a3547] disabled:opacity-50"
+                      >
+                        {receivingId === p.id ? "Receiving…" : "Receive"}
+                      </button>
+                    ) : null}
                   </div>
                 ))}
-                {/* THE DEPARTMENT'S ACT: the repair is finished. It hands the truck
-                    over — it does not put it back on the road. */}
-                {canFinishRepair && openFor(a) ? (
+                {/*
+                 * ONE CONTROL, ONE WORD: MAKE AVAILABLE.
+                 *
+                 * "Repair Complete" sat beside this button saying the same thing
+                 * in a second vocabulary, and it was offered while parts were
+                 * still outstanding — a button promising what the workshop could
+                 * not deliver. The truck leaves the workshop on "Make Available".
+                 * If parts are still outstanding, the truck still goes, and those
+                 * parts go to Procurement, who put them to the Transport Manager
+                 * for approval.
+                 */}
+                {openFor(a) ? (
                   <>
                     <button
                       type="button"
-                      disabled={outstanding.length > 0 || completingBusy}
-                      title={
-                        outstanding.length > 0
-                          ? "Parts for this truck are still outstanding — receive them before the repair is closed."
-                          : "Mark the repair complete. The Transport Manager then releases the truck."
+                      disabled={completingBusy || !canMakeAvailable}
+                      title="Free the truck for the road"
+                      onClick={() =>
+                        outstanding.length > 0 ? setOverriding(a) : setCompleting(a)
                       }
-                      onClick={() => setCompleting(a)}
-                      className="mt-3 h-10 w-full rounded bg-[#34C759] text-[14px] font-medium text-white hover:bg-[#2cab4e] disabled:cursor-not-allowed disabled:opacity-40"
+                      className="mt-3 h-10 w-full rounded bg-[#2F6BD8] text-[14px] font-medium text-white hover:bg-[#2560c4] disabled:cursor-not-allowed disabled:opacity-40"
                     >
-                      Repair Complete
+                      Make Available
                     </button>
                     {outstanding.length > 0 ? (
                       <p className="mt-1.5 text-[11.5px] text-[#B26A00]">
                         {outstanding.length} part{outstanding.length === 1 ? "" : "s"} still
-                        outstanding — receive the delivery first.
+                        outstanding — they go to Procurement, who put them to the Transport
+                        Manager for approval.
                       </p>
                     ) : null}
                   </>
-                ) : null}
-                {/* THE TRANSPORT MANAGER'S ACT: the truck may go back out. */}
-                {canRelease && outstanding.length > 0 ? (
-                  <>
-                    <button
-                      type="button"
-                      disabled={completingBusy}
-                      onClick={() => setOverriding(a)}
-                      className="mt-3 h-10 w-full rounded border border-[#B26A00] bg-white text-[14px] font-medium text-[#B26A00] hover:bg-[#FDF6EC] disabled:opacity-50"
-                    >
-                      Make Available (override)
-                    </button>
-                    <p className="mt-1.5 text-[11.5px] text-[#B26A00]">
-                      {outstanding.length} part{outstanding.length === 1 ? "" : "s"} still
-                      outstanding — releasing the truck now defers them and puts the work on the
-                      workshop's next visit.
-                    </p>
-                  </>
-                ) : null}
-                {canRelease && outstanding.length === 0 ? (
+                ) : canMakeAvailable ? (
                   <button
                     type="button"
-                    disabled={completingBusy || Boolean(openFor(a))}
-                    title={
-                      openFor(a)
-                        ? "The workshop has not marked the repair complete yet."
-                        : "Release the truck to the road."
-                    }
+                    disabled={completingBusy}
+                    title="Release the truck to the road"
                     onClick={() => void completeRepairs(a, "", "release")}
                     className="mt-3 h-10 w-full rounded bg-[#2F6BD8] text-[14px] font-medium text-white hover:bg-[#2560c4] disabled:cursor-not-allowed disabled:opacity-40"
                   >
                     Make Available
                   </button>
-                ) : null}
-                {!canFinishRepair && !canRelease ? (
-                  // A desk without either control reads the status and stops.
+                ) : (
+                  // A desk without the control reads the status and stops.
                   <div className="mt-3 rounded-md bg-[#F1F3F5] px-3 py-2">
                     <p className="text-[12px] font-medium text-[#1B2432]">Status: Under Maintenance</p>
                     <p className="mt-0.5 text-[11.5px] text-[#5C6470]">
                       {outstanding.length > 0
-                        ? `${outstanding.length} part${outstanding.length === 1 ? "" : "s"} still outstanding — the workshop receives them before the repair is closed.`
+                        ? `${outstanding.length} part${outstanding.length === 1 ? "" : "s"} still outstanding — the workshop receives them before the truck goes back out.`
                         : "The workshop is on it; the Transport Manager releases the truck once the repair is closed."}
                     </p>
                   </div>
-                ) : null}
-                {!openFor(a) && !canRelease ? (
+                )}
+                {!openFor(a) && !canMakeAvailable ? (
                   <p className="mt-1.5 text-[11.5px] text-[#5C6470]">
                     Repair closed — waiting for the Transport Manager to release the truck.
                   </p>
@@ -915,38 +1050,26 @@ function EngineeringRequestsPage() {
    * it was in, what was done each time, what it cost, how long it stood, and the
    * thread in which its repair was argued out. See the component's own note.
    */
-  const hubLog = (
-    <MaintenanceLog orders={orders} requisitions={requisitions} heads={heads} tails={tails} />
-  );
+  const hubLog =
+    section !== "log" ? null : (
+      <MaintenanceLog orders={orders} requisitions={requisitions} heads={heads} tails={tails} />
+    );
 
   return (
     <div className="flex w-full flex-col gap-5 bg-[#F1F2F4] p-4 pb-28 md:p-[30px] md:pb-[30px]">
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div className="flex flex-col gap-[5px] md:max-w-[520px]">
-          <h2 className="text-[24px] font-medium leading-8 text-[#1B2432]">Maintenance</h2>
+          <h2 className="text-[24px] font-medium leading-8 text-[#1B2432]">
+            {isHeadOfEngineering ? "Head of Engineering" : "Maintenance"}
+          </h2>
           <p className="text-[11.4px] font-normal uppercase leading-4 tracking-[0.4px] text-[rgba(92,100,112,0.6)]">
-            Parts and lubricant requests, the maintenance cycle, and the official report
+            Parts requests, the maintenance cycle, and the official report
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={!canRaise}
-            title={canRaise ? undefined : "Requests are raised by the workshop — this seat reviews them"}
-            onClick={() => setLubeForm(true)}
-            className="h-10 rounded bg-[#1B2432] px-4 text-[14px] font-medium text-white hover:bg-[#2a3547] disabled:opacity-40"
-          >
-            Request Lubricant
-          </button>
-          <button
-            type="button"
-            disabled={!canRaise}
-            title={canRaise ? undefined : "Requests are raised by the workshop — this seat reviews them"}
-            onClick={() => setPartsForm(true)}
-            className="h-10 rounded bg-[#ED351D] px-4 text-[14px] font-medium text-white hover:bg-[#d62e19] disabled:opacity-40"
-          >
-            Request Part
-          </button>
+          {/* Raise buttons removed from this header by request: the requests
+              themselves live on the Requests tab, and the header is for reading
+              the maintenance cycle, not for filing an ask. */}
           <button
             type="button"
             onClick={() => setReportView(true)}
@@ -967,7 +1090,11 @@ function EngineeringRequestsPage() {
             ["queue", `Maintenance Queue (${maintAssets.length})`],
             ["log", "Maintenance Log"],
           ] as const
-        ).map(([key, label]) => (
+        )
+          // Inspecting a returning truck is the shop floor's work, so the Head of
+          // Engineering's portal does not carry the Check-up Queue at all.
+          .filter(([key]) => !(isHeadOfEngineering && key === "checkup"))
+          .map(([key, label]) => (
           <button
             key={key}
             type="button"
@@ -989,7 +1116,7 @@ function EngineeringRequestsPage() {
 
       {section === "requests" ? authorizationBoard : null}
 
-      {section === "checkup" ? hubCheckup : null}
+      {section === "checkup" && !isHeadOfEngineering ? hubCheckup : null}
       {section === "queue" ? hubQueue : null}
       {section === "log" ? hubLog : null}
 
@@ -1012,6 +1139,19 @@ function EngineeringRequestsPage() {
           onDone={() => void refresh()}
         />
       ) : null}
+      {reviewFuel ? (
+        <FuelReviewDialog
+          row={reviewFuel}
+          busy={busyId === reviewFuel.id}
+          onClose={() => setReviewFuel(null)}
+          onValidate={async () => {
+            if (await decideFuel(reviewFuel, true, true)) setReviewFuel(null);
+          }}
+          onDecline={async (reason) => {
+            if (await decideFuel(reviewFuel, false, true, reason)) setReviewFuel(null);
+          }}
+        />
+      ) : null}
       {hoeReviewing ? (
         <GroupReviewDialog
           group={hoeReviewing}
@@ -1031,7 +1171,7 @@ function EngineeringRequestsPage() {
           asset={completing}
           busy={completingBusy}
           onClose={() => (completingBusy ? null : setCompleting(null))}
-          onConfirm={(notes) => void completeRepairs(completing, notes)}
+          onConfirm={(notes, details) => void completeRepairs(completing, notes, "repair", details)}
         />
       ) : null}
       {overriding ? (
@@ -1316,137 +1456,6 @@ const isOilItem = (it?: InventoryItem | null) =>
 const isOilLine = (r: InventoryRequisition, itemOf: (id: string) => InventoryItem | undefined) =>
   isOilItem(itemOf(r.itemId)) || OIL_TEXT_RX.test(r.part) || OIL_SKU_RX.test(r.part);
 
-/** The unit a quantity chip prints — the bulk tank's Diesel/Gas words, shelf oil in litres. */
-const qtyChipLabel = (qty: number, name: string) =>
-  name === "Gas" ? `${qty.toLocaleString("en-NG")} kg` : `${qty.toLocaleString("en-NG")}litres`;
-
-/** One card's printable slip — the printer icon on the card. */
-function printRequestSlip(
-  head: string,
-  meta: string,
-  description: string,
-  lines: Array<[string, string, string]>,
-) {
-  const win = window.open("", "_blank", "width=760,height=680");
-  if (!win) {
-    toast.error("The print sheet could not be opened — allow pop-ups.");
-    return;
-  }
-  const rows = lines
-    .map(([a, b, c]) => `<tr><td>${a}</td><td>${b}</td><td>${c}</td></tr>`)
-    .join("");
-  win.document.write(
-    `<!doctype html><html><head><title>${head}</title>
-    <style>body{font-family:system-ui,sans-serif;padding:32px;color:#1B2432}
-    h1{font-size:20px;margin:0 0 4px}table{width:100%;border-collapse:collapse;margin-top:16px}
-    td,th{border:1px solid #E2E5E9;padding:8px;text-align:left;font-size:14px}th{background:#F7F8FA}</style>
-    </head><body><h1>${head}</h1><p>${meta}</p>
-    <p><strong>Description:</strong> ${description || "&mdash;"}</p>
-    <table><tr><th>Item</th><th>Quantity</th><th>Available stock</th></tr>${rows}</table>
-    <p><small>Engineering Requests Authorization &mdash; FleetOpsX</small></p>
-    </body></html>`,
-  );
-  win.document.close();
-  win.focus();
-  win.print();
-}
-
-/** A decision button's look: enabled green authorize, white reject, gray pending. */
-function DecisionButtons({
-  hoePending,
-  busy,
-  onReject,
-  onAuthorize,
-  onEdit,
-  onReview,
-  onPrint,
-  authorizeLabel = "Authorize Part Approval",
-}: {
-  /** Still on the Head of Engineering's desk — the design's disabled gray button. */
-  hoePending: boolean;
-  /** The Head of Engineering reviewing his own queue, on this same card. */
-  onReview?: () => void;
-  busy: boolean;
-  onReject?: () => void;
-  onAuthorize?: () => void;
-  /** The authorizing desk's correction to the ask — a wrong part, a wrong count. */
-  onEdit?: () => void;
-  onPrint: () => void;
-  authorizeLabel?: string;
-}) {
-  if (hoePending) {
-    return (
-      <div className="flex items-center gap-2">
-        {onReview ? (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={onReview}
-            className="h-9 rounded-lg bg-[#2ECC71] px-3.5 text-[13px] font-medium text-white hover:bg-[#28b564] disabled:opacity-60"
-          >
-            Review Request
-          </button>
-        ) : (
-          <button
-            type="button"
-            disabled
-            title="Awaiting Head of Engineering review"
-            className="h-9 rounded-lg bg-[#C4CAD2] px-3.5 text-[13px] font-medium text-white"
-          >
-            Authorize Approval
-          </button>
-        )}
-        <button
-          type="button"
-          onClick={onPrint}
-          aria-label="Print request slip"
-          className="grid size-9 place-items-center rounded-lg text-[#8E95A1] hover:bg-[#F1F2F4] hover:text-[#1B2432]"
-        >
-          <Printer className="size-4" strokeWidth={1.75} />
-        </button>
-      </div>
-    );
-  }
-  return (
-    <div className="flex items-center gap-2">
-      {onEdit ? (
-        <button
-          type="button"
-          disabled={busy}
-          onClick={onEdit}
-          className="h-9 rounded-lg border border-[#E2E5E9] bg-white px-3.5 text-[13px] font-medium text-[#1B2432] hover:bg-[#F7F8FA] disabled:opacity-60"
-        >
-          Edit Request
-        </button>
-      ) : null}
-      <button
-        type="button"
-        disabled={busy}
-        onClick={onReject}
-        className="h-9 rounded-lg border border-[#E2E5E9] bg-white px-3.5 text-[13px] font-medium text-[#5C6470] hover:bg-[#F7F8FA] disabled:opacity-60"
-      >
-        Reject Request
-      </button>
-      <button
-        type="button"
-        disabled={busy}
-        onClick={onAuthorize}
-        className="h-9 rounded-lg bg-[#2ECC71] px-3.5 text-[13px] font-medium text-white hover:bg-[#28b564] disabled:opacity-60"
-      >
-        {authorizeLabel}
-      </button>
-      <button
-        type="button"
-        onClick={onPrint}
-        aria-label="Print request slip"
-        className="grid size-9 place-items-center rounded-lg text-[#8E95A1] hover:bg-[#F1F2F4] hover:text-[#1B2432]"
-      >
-        <Printer className="size-4" strokeWidth={1.75} />
-      </button>
-    </div>
-  );
-}
-
 /** The stages the TM's board still shows: HOE-pending rows sit grayed right here. */
 const BOARD_STAGES = new Set([
   "Awaiting HOE Review",
@@ -1458,32 +1467,37 @@ const boardStageVisible = (stage: string) => BOARD_STAGES.has(stage);
 const boardStageTmReady = (g: { stage: string }) => g.stage !== "Awaiting HOE Review";
 
 function EngineeringRequestsBoard({
-  tab,
-  setTab,
   boardParts,
   boardLubeGroups,
   engineFuel,
+  onReviewFuel,
   items,
   busyId,
   onRejectGroup,
   onApproveGroup,
   onEditGroup,
   onReviewGroup,
+  /** Only the Transport Manager (and Platform Admin) may authorize or reject. */
+  canAuthorize,
+  canReviewHoe,
   onDecideFuel,
   stockOf,
   itemById,
   lubTankStock,
+  heads,
 }: {
-  tab: Tab;
-  setTab: (t: Tab) => void;
-  /** Parts-tab groups: from Awaiting HOE Review (disabled rows) to Awaiting
+  /** Part groups: from Awaiting HOE Review (disabled rows) to Awaiting
    *  Admin Approval (the rows this desk decides). */
   boardParts: RequestGroup[];
-  /** Oil-shelf requisitions that ride the Lubricant tab, same stage grammar. */
+  /** Oil-shelf requisitions, same stage grammar — same queue. */
   boardLubeGroups: RequestGroup[];
   /** Diesel/Gas tank draws still in the loop. */
   engineFuel: FuelRequest[];
+  /** Opens the HOE review dialog for a tank draw — it never approves directly. */
+  onReviewFuel: (row: FuelRequest) => void;
   items: InventoryItem[];
+  /** The registry — a ticket stores a plate, the card names the head. */
+  heads: TruckHead[];
   busyId: string | null;
   onRejectGroup: (key: string, lines: InventoryRequisition[]) => void;
   onApproveGroup: (key: string, lines: InventoryRequisition[]) => void;
@@ -1491,6 +1505,10 @@ function EngineeringRequestsBoard({
   onEditGroup?: (g: RequestGroup) => void;
   /** The Head of Engineering's review of what is still on his own desk. */
   onReviewGroup?: (g: RequestGroup) => void;
+  /** False for the desk that raised the request: it tracks, it does not decide. */
+  canAuthorize: boolean;
+  /** The department's review seat (server: isEngineeringReviewer). */
+  canReviewHoe: boolean;
   onDecideFuel: (r: FuelRequest, approve: boolean, hoe: boolean) => void;
   stockOf: (part: string) => number | null;
   itemById: (id: string) => InventoryItem | undefined;
@@ -1498,21 +1516,77 @@ function EngineeringRequestsBoard({
   lubTankStock: Record<string, number>;
 }) {
   const [page, setPage] = useState(0);
-  const rows = tab === "parts" ? boardParts.length : boardLubeGroups.length + engineFuel.length;
-  const pageCount = Math.max(1, Math.ceil(rows / 5));
+  /** Rows per page on the request board (owner word, 19 Nov 2026: 5 was too small). */
+  const PAGE = 15;
+  /**
+   * ONE QUEUE (owner word, 18 Nov 2026).
+   *
+   * Diesel & Oils sat in its own tab beside Parts Requests, so a desk cleared
+   * one queue, then had to remember the other — and a diesel draw the store
+   * raised waited behind a tab nobody opened. Parts, oil-shelf asks and tank
+   * draws are the same decision for the same seat, so they are one REQUEST
+   * queue now, in the order the chain decides them: parts, oils, then draws.
+   */
+  type BoardItem =
+    | { kind: "p"; group: RequestGroup }
+    | { kind: "l"; group: RequestGroup }
+    | { kind: "f"; row: FuelRequest };
+  /**
+   * WHO SEES THE WHOLE QUEUE. The old Diesel & Oils tab belonged to the desks
+   * that decide a draw, not to the workshop — it raises parts and tracks them,
+   * and a bulk tank draw is not its ticket. Merging the tabs must not hand it
+   * the draws it could never open, so parts stay its queue while the Transport
+   * Manager and the Head of Engineering read one Request queue of all three.
+   */
+  const seesWholeQueue = canAuthorize || canReviewHoe;
+  const boardItems: BoardItem[] = [
+    ...boardParts.map((group) => ({ kind: "p" as const, group })),
+    ...(seesWholeQueue ? boardLubeGroups.map((group) => ({ kind: "l" as const, group })) : []),
+    ...(seesWholeQueue ? engineFuel.map((row) => ({ kind: "f" as const, row })) : []),
+  ];
+  /**
+   * THE TRANSPORT MANAGER'S OWN WORK COMES FIRST (owner word, 19 Nov 2026).
+   *
+   * His approvals sat wherever they fell in the queue, behind every row still
+   * waiting on Engineering or the Head of Engineering, so clearing eleven of
+   * them meant walking page after page to find the ones his buttons could act
+   * on. Anything awaiting HIS word is lifted above anything that is not; the
+   * order inside each half is untouched, so nothing that was at the top moves.
+   * Same test the cards' buttons use — this only changes the order, never who
+   * may press what.
+   */
+  const awaitsTm = (x: BoardItem) =>
+    x.kind === "f" ? tmAuthorizableFuel(x.row) : boardStageTmReady(x.group);
+  /** The same lift for the Head of Engineering's own desk — his reviews first. */
+  const awaitsHoe = (x: BoardItem) =>
+    x.kind === "f" ? hoeReviewableFuel(x.row) : !boardStageTmReady(x.group);
+  // Whichever desk is reading, its own decisions come first; a desk that only
+  // tracks the queue keeps the order it always had.
+  const firstForThisDesk: (x: BoardItem) => boolean = canAuthorize
+    ? awaitsTm
+    : canReviewHoe
+      ? awaitsHoe
+      : () => false;
+  const orderedItems = [
+    ...boardItems.filter(firstForThisDesk),
+    ...boardItems.filter((x) => !firstForThisDesk(x)),
+  ];
+  const rows = boardItems.length;
+  const pageCount = Math.max(1, Math.ceil(rows / PAGE));
   const current = Math.min(page, pageCount - 1);
-  const windowed = <T,>(list: T[]) => list.slice(current * 5, current * 5 + 5);
+  const pageItems = orderedItems.slice(current * PAGE, current * PAGE + PAGE);
 
-  const csvFor =
-    tab === "parts"
-      ? () =>
-          toCsv([
+  // ONE SHEET, because it is one queue: parts, oils and draws in the same
+  // eight columns, in the order the board lists them.
+  const csvFor = () =>
+    toCsv([
             [
               "Date",
               "Request",
               "Target",
               "Requested by",
-              "Part",
+              "Approved by",
+              "Item",
               "Quantity",
               "Available Stock",
               "Stage",
@@ -1523,26 +1597,14 @@ function EngineeringRequestsBoard({
                 g.key,
                 g.truckReg === "WORKSHOP" ? "Workshop" : g.truckReg,
                 g.requestedBy || "",
+                g.reviewedBy || "",
                 l.part,
                 String(l.quantity),
                 String(stockOf(l.part) ?? ""),
                 g.stage,
               ]),
             ),
-          ])
-      : () =>
-          toCsv([
-            [
-              "Date",
-              "Request",
-              "Target",
-              "Requested by",
-              "Lubricant",
-              "Quantity",
-              "Available Stock",
-              "Stage",
-            ],
-            ...boardLubeGroups.flatMap((g) =>
+            ...(seesWholeQueue ? boardLubeGroups.flatMap((g) =>
               g.lines.map((l) => {
                 const it = itemById(l.itemId);
                 return [
@@ -1550,103 +1612,97 @@ function EngineeringRequestsBoard({
                   g.key,
                   g.truckReg === "WORKSHOP" ? "Workshop" : g.truckReg,
                   g.requestedBy || "",
+                  g.reviewedBy || "",
                   it ? `${it.name}${it.sku ? ` (${it.sku})` : ""}` : l.part,
                   qtyChipLabel(l.quantity, "Diesel"),
                   String(it?.stock ?? ""),
                   g.stage,
                 ];
               }),
-            ),
-            ...engineFuel.map((r) => [
+            ) : []),
+            ...(seesWholeQueue ? engineFuel.map((r) => [
               String(r.createdAt).slice(0, 10),
               r.reference,
               r.plateNumber === "WORKSHOP" ? "Workshop" : r.plateNumber || "",
               r.requestedBy || "",
+              r.reviewedBy || "",
               r.fuelType,
               qtyChipLabel(r.quantity, r.fuelType),
               String(lubTankStock[r.fuelType] ?? ""),
               fuelBadge(r).label,
-            ]),
-          ]);
+            ]) : []),
+    ]);
 
   return (
     <div className="w-full rounded-[10px] border border-[#E2E5E9] bg-white p-5 shadow-[0px_4px_16px_rgba(12,12,13,0.05)]">
       <div className="mb-5 flex flex-wrap items-start justify-between gap-4 border-b border-[#E2E5E9] pb-5">
         <p className="flex items-center gap-2">
           <span className="text-[20px] font-semibold leading-7 tracking-[0.4px] text-[#1B2432]">
-            Part Request Awaiting Approval
+            Request Awaiting Approval
           </span>
           <span className="grid h-6 min-w-6 place-items-center rounded-md bg-[#ED351D] px-1.5 text-[12px] font-semibold text-white">
             {rows}
           </span>
         </p>
         <div className="flex h-10 items-center rounded-lg bg-[#F1F2F4] px-1">
-          {(
-            [
-              ["parts" as Tab, `Parts Requests (${boardParts.length})`],
-              [
-                "lubricant" as Tab,
-                `Lubricant Requests (${boardLubeGroups.length + engineFuel.length})`,
-              ],
-            ] as [Tab, string][]
-          ).map(([t, label]) => (
-            <button
-              key={t}
-              type="button"
-              onClick={() => {
-                setTab(t);
-                setPage(0);
-              }}
-              className={cn(
-                "h-8 rounded-md px-3 text-[13px] font-medium",
-                tab === t
-                  ? "bg-white text-[#1B2432] shadow-sm"
-                  : "text-[#8E95A1] hover:text-[#344256]",
-              )}
-            >
-              {label}
-            </button>
-          ))}
+          {/*
+           * ONE NAME, ONE QUEUE (owner word, 18 Nov 2026). "Parts Requests" and
+           * "Diesel & Oils" were two tabs over one decision. The label says
+           * Request because a diesel draw is not a part — and the count is the
+           * whole queue, not one half of it.
+           */}
+          <span className="grid h-8 place-items-center rounded-md bg-white px-3 text-[13px] font-medium text-[#1B2432] shadow-sm">
+            Request ({rows})
+          </span>
         </div>
       </div>
 
       {rows === 0 ? (
         <FigmaEmptyState
-          title={`No ${tab === "parts" ? "parts" : "lubricant"} request awaits approval`}
-          body={
-            tab === "parts"
-              ? "Engineering raises; HOE validates; what reaches this desk needs your authorization."
-              : "Bulk tank draws and oil shelf asks land here — HOE first, then your word."
-          }
+          title="No request awaits approval"
+          body="Engineering raises; HOE validates; what reaches this desk needs your authorization. Parts, oil-shelf asks and bulk tank draws all land in this one queue."
         />
       ) : (
         <div className="flex flex-col gap-4">
-          {tab === "parts" ? (
-            windowed(boardParts).map((g) => {
+          {pageItems
+            .filter((x) => x.kind === "p")
+            .map(({ group: g }) => {
               const hoe = !boardStageTmReady(g);
               return (
                 <div key={g.key} className="rounded-[10px] border border-[#E2E5E9] bg-white p-4">
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div>
                       <p className="text-[15px] font-semibold text-[#1B2432]">
-                        {g.truckReg === "WORKSHOP" ? "Workshop" : g.truckReg}
+                        {g.truckLabel || truckRefLabel(g.truckReg, heads)}
                       </p>
                       <p className="mt-0.5 text-[13px] text-[#344256]">
                         Requested by:{" "}
-                        <span className="font-medium">Maintainer {g.requestedBy || "\u2014"}</span>
+                        <span className="font-medium">{g.requestedBy || "\u2014"}</span>
+                        {/* WHEN, BESIDE WHO (owner word, 25 Nov 2026). */}
+                        <span className="text-[#6B7788]">{stampBeside(g.requestedAt)}</span>
+                        {g.reviewedBy ? (
+                          <span>
+                            {" · "}
+                            {g.stage === "Rejected" ? "Declined" : "Approved"} by:{" "}
+                            <span className="font-medium">{g.reviewedBy}</span>
+                            <span className="text-[#6B7788]">{stampBeside(g.reviewedAt)}</span>
+                          </span>
+                        ) : null}
                       </p>
                     </div>
                     <DecisionButtons
                       hoePending={hoe}
                       busy={busyId === g.key}
-                      onEdit={hoe || !onEditGroup ? undefined : () => onEditGroup(g)}
+                      // Correction happens BEFORE the chain decides the ask, so the
+                      // control follows the desk's permission, not the stage.
+                      onEdit={onEditGroup ? () => onEditGroup(g) : undefined}
                       onReview={hoe && onReviewGroup ? () => onReviewGroup(g) : undefined}
-                      onReject={() => onRejectGroup(g.key, g.lines)}
-                      onAuthorize={() => onApproveGroup(g.key, g.lines)}
+                      onReject={canAuthorize ? () => onRejectGroup(g.key, g.lines) : undefined}
+                      onAuthorize={canAuthorize ? () => onApproveGroup(g.key, g.lines) : undefined}
                       onPrint={() =>
                         printRequestSlip(
                           `Request ${g.key} — ${g.truckReg === "WORKSHOP" ? "Workshop" : g.truckReg}`,
-                          `Requested by Maintainer ${g.requestedBy || "\u2014"} • ${String(g.date).slice(0, 10)} • ${g.stage}`,
+                          `Requested by ${g.requestedBy || "\u2014"}${g.reviewedBy ? ` • Approved by ${g.reviewedBy}` : ""} • ${String(g.date).slice(0, 10)} • ${g.stage}`,
                           g.description,
                           g.lines.map((l) => [
                             l.part,
@@ -1684,36 +1740,54 @@ function EngineeringRequestsBoard({
                       </div>
                     ))}
                   </div>
+                  {/* A part walked back to the store: visible on the ticket, with
+                      the value the truck was credited. */}
+                  <ReturnedNote lines={g.lines} className="mt-2" />
                 </div>
               );
-            })
-          ) : (
-            <>
-              {windowed(boardLubeGroups).map((g) => {
+            })}
+          {pageItems
+            .filter((x) => x.kind === "l")
+            .map(({ group: g }) => {
                 const hoe = !boardStageTmReady(g);
                 return (
                   <div key={g.key} className="rounded-[10px] border border-[#E2E5E9] bg-white p-4">
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div>
                         <p className="text-[15px] font-semibold text-[#1B2432]">
-                          {g.truckReg === "WORKSHOP" ? "Workshop" : g.truckReg}
+                          {g.truckLabel || truckRefLabel(g.truckReg, heads)}
                         </p>
                         <p className="mt-0.5 text-[13px] text-[#344256]">
                           Requested by:{" "}
-                          <span className="font-medium">Maintainer {g.requestedBy || "\u2014"}</span>
+                          <span className="font-medium">{g.requestedBy || "\u2014"}</span>
+                          {/* WHEN, BESIDE WHO (owner word, 25 Nov 2026). */}
+                          <span className="text-[#6B7788]">{stampBeside(g.requestedAt)}</span>
+                          {g.reviewedBy ? (
+                            <span>
+                              {" · "}
+                              {g.stage === "Rejected" ? "Declined" : "Approved"} by:{" "}
+                              <span className="font-medium">{g.reviewedBy}</span>
+                              <span className="text-[#6B7788]">{stampBeside(g.reviewedAt)}</span>
+                            </span>
+                          ) : null}
                         </p>
                       </div>
                       <DecisionButtons
                         hoePending={hoe}
                         busy={busyId === g.key}
-                        onEdit={hoe || !onEditGroup ? undefined : () => onEditGroup(g)}
+                        // Correction happens BEFORE the chain decides the ask, so the
+                      // control follows the desk's permission, not the stage.
+                      onEdit={onEditGroup ? () => onEditGroup(g) : undefined}
                         onReview={hoe && onReviewGroup ? () => onReviewGroup(g) : undefined}
-                        onReject={() => onRejectGroup(g.key, g.lines)}
-                        onAuthorize={() => onApproveGroup(g.key, g.lines)}
+                        // HEAD OF ENGINEERING FIRST (owner word, 17 Nov 2026). Until
+                        // his review clears the ask, the Transport Manager's buttons
+                        // stay inert — the same gate the Parts tab uses.
+                        onReject={canAuthorize && !hoe ? () => onRejectGroup(g.key, g.lines) : undefined}
+                        onAuthorize={canAuthorize && !hoe ? () => onApproveGroup(g.key, g.lines) : undefined}
                         onPrint={() =>
                           printRequestSlip(
                             `Request ${g.key} — ${g.truckReg === "WORKSHOP" ? "Workshop" : g.truckReg}`,
-                            `Requested by Maintainer ${g.requestedBy || "\u2014"} • ${String(g.date).slice(0, 10)} • ${g.stage}`,
+                            `Requested by ${g.requestedBy || "\u2014"}${g.reviewedBy ? ` • Approved by ${g.reviewedBy}` : ""} • ${String(g.date).slice(0, 10)} • ${g.stage}`,
                             g.description,
                             g.lines.map((l) => {
                               const it = itemById(l.itemId);
@@ -1761,78 +1835,54 @@ function EngineeringRequestsBoard({
                     </div>
                   </div>
                 );
-              })}
-              {windowed(engineFuel).map((r) => {
-                const hoe = r.status === "Requested";
-                return (
-                  <div key={r.id} className="rounded-[10px] border border-[#E2E5E9] bg-white p-4">
-                    <div className="flex flex-wrap items-start justify-between gap-3">
-                      <div>
-                        <p className="text-[15px] font-semibold text-[#1B2432]">
-                          {r.plateNumber === "WORKSHOP" ? "Workshop" : r.plateNumber || r.reference}
-                        </p>
-                        <p className="mt-0.5 text-[13px] text-[#344256]">
-                          Requested by:{" "}
-                          <span className="font-medium">Maintainer {r.requestedBy || "\u2014"}</span>
-                        </p>
-                      </div>
-                      <DecisionButtons
-                        hoePending={hoe}
-                        busy={busyId === r.id}
-                        onReject={hoe ? undefined : () => onDecideFuel(r, false, false)}
-                        onAuthorize={() => onDecideFuel(r, true, hoe)}
-                        onPrint={() =>
-                          printRequestSlip(
-                            `${r.reference} — ${r.fuelType}`,
-                            `Requested by Maintainer ${r.requestedBy || "\u2014"} • ${r.plateNumber === "WORKSHOP" ? "Workshop" : r.plateNumber || "\u2014"} • ${String(r.createdAt).slice(0, 10)}`,
-                            r.purpose || "",
-                            [
-                              [
-                                r.fuelType,
-                                qtyChipLabel(r.quantity, r.fuelType),
-                                lubTankStock[r.fuelType] != null
-                                  ? qtyChipLabel(Number(lubTankStock[r.fuelType]), r.fuelType)
-                                  : "\u2014",
-                              ],
-                            ],
-                          )
-                        }
-                      />
-                    </div>
-                    <div className="mt-2 rounded-md border border-[#E2E5E9] bg-[#FCFCFD] px-3 py-2.5">
-                      <p className="text-[13px] font-semibold text-[#1B2432]">Description:</p>
-                      <p className="mt-0.5 text-[13px] text-[#344256]">{r.purpose || "\u2014"}</p>
-                    </div>
-                    <div className="mt-2 overflow-hidden rounded-md border border-[#E2E5E9]">
-                      <div className="grid grid-cols-[1fr_90px_140px] items-center bg-[#F1F3F5] px-3 py-1.5 text-[13px] text-[#5C6470]">
-                        <span>Lubricant</span>
-                        <span className="text-center">Quantity</span>
-                        <span className="text-right">Available Stock</span>
-                      </div>
-                      <div className="grid grid-cols-[1fr_90px_140px] items-center border-t border-[#E2E5E9] bg-white px-3 py-1.5">
-                        <span className="text-[13.5px] text-[#344256]">{r.fuelType}</span>
-                        <span className="justify-self-center rounded-md border border-[#E2E5E9] px-2.5 py-0.5 text-[13px] font-medium tabular-nums text-[#344256]">
-                          {qtyChipLabel(r.quantity, r.fuelType)}
-                        </span>
-                        <span className="text-right text-[13px] font-medium tabular-nums text-[#344256]">
-                          {lubTankStock[r.fuelType] != null
+            })}
+          {pageItems
+            .filter((x) => x.kind === "f")
+            .map(({ row: r }) => (
+                <FuelDrawCard
+                  key={r.id}
+                  row={r}
+                  tankStock={lubTankStock}
+                  busy={busyId === r.id}
+                  // Engineering clears the draw first; the TM's buttons appear
+                  // only once it has been validated — the same gate as the parts
+                  // tab, and the same card the other board draws.
+                  canReview={hoeReviewableFuel(r) && canReviewHoe}
+                  canAuthorize={canAuthorize}
+                  // Opens the review dialog — the draw is read in full before
+                  // any money leaves the tank.
+                  onReview={() => onReviewFuel(r)}
+                  // The card shows Reject at both stages; which decision it
+                  // records depends on whose word the draw waits on.
+                  onReject={() =>
+                    void onDecideFuel(r, false, hoeReviewableFuel(r) && canReviewHoe)
+                  }
+                  onAuthorize={() => void onDecideFuel(r, true, false)}
+                  onPrint={() =>
+                    printRequestSlip(
+                      `${r.reference} — ${r.fuelType}`,
+                      `Requested by ${r.requestedBy || "\u2014"}${r.reviewedBy ? ` • Approved by ${r.reviewedBy}` : ""} • ${r.truckLabel || (r.plateNumber === "WORKSHOP" ? "Workshop" : r.plateNumber || "\u2014")} • ${String(r.createdAt).slice(0, 10)}`,
+                      r.purpose || "",
+                      [
+                        [
+                          r.fuelType,
+                          qtyChipLabel(r.quantity, r.fuelType),
+                          lubTankStock[r.fuelType] != null
                             ? qtyChipLabel(Number(lubTankStock[r.fuelType]), r.fuelType)
-                            : "\u2014"}
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </>
-          )}
+                            : "\u2014",
+                        ],
+                      ],
+                    )
+                  }
+                />
+              ))}
         </div>
       )}
 
       {rows > 0 ? (
         <div className="mt-4 flex flex-wrap items-center justify-between gap-3">
           <p className="text-[13px] text-[#8E95A1]">
-            {rows === 0 ? "0" : `${current * 5 + 1} - ${Math.min(rows, (current + 1) * 5)}`} of{" "}
+            {rows === 0 ? "0" : `${current * PAGE + 1} - ${Math.min(rows, (current + 1) * PAGE)}`} of{" "}
             {rows}
           </p>
           <div className="flex items-center gap-2">

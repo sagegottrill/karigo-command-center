@@ -2,6 +2,7 @@ import { createFileRoute, redirect } from "@tanstack/react-router";
 import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { downloadCsvBlob } from "@/lib/fleetopsx/table-export";
+import { poReference } from "@/lib/fleetopsx/display-ids";
 import { RequestProcurementModal } from "@/components/fleetopsx/store-request-procurement";
 import {
   CardShell,
@@ -79,10 +80,23 @@ const seesCost = () => authService.getRoles().some((r: string) => COST_ROLES.inc
 
 function pillFor(status: string): { label: string; tone: "amber" | "green" | "red" | "blue" } {
   switch (status) {
+    // "Requested" is the buying desk's desk, not the Transport Manager's: the
+    // request is with Procurement until they approve it and send it up.
     case "Requested":
-      return { label: "Awaiting Admin Approval", tone: "amber" };
+    case "Draft":
+      return { label: "With Procurement", tone: "amber" };
     case "Sourcing":
-      return { label: "Approved by Admin", tone: "green" };
+      return { label: "With Procurement · sourcing", tone: "amber" };
+    case "Awaiting TM Approval":
+      return { label: "With Transport Manager", tone: "amber" };
+    case "Approved":
+      return { label: "Approved — Procurement buying", tone: "green" };
+    case "Awaiting Receipt Approval":
+      return { label: "Delivery — receipt to confirm", tone: "amber" };
+    case "Queried":
+      return { label: "Queried — see the note", tone: "red" };
+    case "Rejected":
+      return { label: "Declined by Procurement", tone: "red" };
     case "Procured":
       return { label: "Delivered · Stocked", tone: "blue" };
     default:
@@ -161,15 +175,53 @@ function ProcurementRequestsPage() {
     [pos, items, optionFamily],
   );
 
+  /**
+   * ONE REQUEST, ONE CARD (owner word, 25 Nov 2026).
+   *
+   * A truck's battery, brake pads, oil and grease are raised together and share
+   * a buying reference (PO-xxxxx), so they are read together: one card listing
+   * every item, not four cards the store has to piece back into one job. A
+   * legacy single-row request keeps its own card — its linked reference is the
+   * shelf SKU, which two different buys of the same part would share.
+   */
+  const requestsOf = useMemo(() => {
+    const groups: Array<{ key: string; po: PoRow; rows: PoRow[] }> = [];
+    const at = new Map<string, number>();
+    for (const po of familyPos) {
+      const ref = String(po.linkedId ?? "").trim();
+      if (!ref.startsWith("PO-")) {
+        groups.push({ key: po.id, po, rows: [po] });
+        continue;
+      }
+      const seen = at.get(ref);
+      if (seen === undefined) {
+        at.set(ref, groups.length);
+        groups.push({ key: ref, po, rows: [po] });
+      } else {
+        groups[seen]?.rows.push(po);
+      }
+    }
+    return groups;
+  }, [familyPos]);
+
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    if (!q) return familyPos;
-    return familyPos.filter((po) =>
-      `${po.partName} ${po.vendor ?? ""} ${po.requestedBy ?? ""} ${po.note ?? ""} ${dateOf(po.date)}`
+    if (!q) return requestsOf;
+    return requestsOf.filter((g) =>
+      [
+        poReference(g.po),
+        g.po.truckReg ?? "",
+        g.po.vendor ?? "",
+        g.po.requestedBy ?? "",
+        g.po.note ?? "",
+        dateOf(g.po.date),
+        ...g.rows.flatMap((r) => [r.partName, r.sku ?? "", r.decisionNote ?? ""]),
+      ]
+        .join(" ")
         .toLowerCase()
         .includes(q),
     );
-  }, [familyPos, query]);
+  }, [requestsOf, query]);
 
   const pageCount = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safePage = Math.min(page, pageCount - 1);
@@ -210,20 +262,24 @@ function ProcurementRequestsPage() {
         "Status",
         "Vendor",
         "Procurement Note",
+        "Truck",
       ],
-      ...filtered.flatMap((po) =>
-        linesOf(po).map((l) => [
-          dateOf(po.date),
-          `PO-${po.id.substring(0, 6).toUpperCase()}`,
+      // One line of the sheet per ITEM, all of them under the same reference —
+      // a four-item request reads as four rows of one buy.
+      ...filtered.flatMap((g) =>
+        g.rows.flatMap(linesOf).map((l) => [
+          dateOf(g.po.date),
+          poReference(g.po),
           familyOption,
           l.sku,
           l.name,
-          po.requestedBy ?? "",
+          g.po.requestedBy ?? "",
           String(l.quantity),
           l.price == null ? "" : String(l.price),
-          po.status,
-          po.vendor ?? "",
-          po.note ?? "",
+          g.po.status,
+          g.po.vendor ?? "",
+          g.po.note ?? "",
+          g.po.truckReg ?? "",
         ]),
       ),
     ];
@@ -248,7 +304,7 @@ function ProcurementRequestsPage() {
     <>
       <StorePageShell
         title="Procurement Order"
-        subtitle="Manage and issue received approved parts requests."
+        subtitle="What the store asked Procurement to buy — approved there first, then authorised by the Transport Manager."
         actions={
           <button
             type="button"
@@ -285,17 +341,18 @@ function ProcurementRequestsPage() {
             <div className="py-10">
               <FigmaEmptyState
                 title="No procurement request on this family"
-                body="Raise the first buy with Request Procurement — the store names the line and the quantity; the Transport Manager authorises the spend."
+                body="Raise the first buy with Request Procurement — name the truck, add every item it needs, and send one request. Procurement approves it, then the Transport Manager authorises the spend."
               />
             </div>
           ) : (
             <div className="mt-4 grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-3">
-              {pageRows.map((po) => (
+              {pageRows.map((group) => (
                 <PoCard
-                  key={po.id}
-                  po={po}
-                  lines={linesOf(po)}
-                  onProcured={() => markProcured(po)}
+                  key={group.key}
+                  po={group.po}
+                  rows={group.rows}
+                  lines={group.rows.flatMap(linesOf)}
+                  onProcured={() => markProcured(group.po)}
                 />
               ))}
             </div>
@@ -341,10 +398,13 @@ function ProcurementRequestsPage() {
 
 function PoCard({
   po,
+  rows,
   lines,
   onProcured,
 }: {
   po: PoRow;
+  /** Every line of the request — a multi-item buy is one card. */
+  rows: PoRow[];
   lines: PoLine[];
   onProcured: () => Promise<void>;
 }) {
@@ -352,7 +412,7 @@ function PoCard({
   const [busy, setBusy] = useState(false);
   const [unitDraft, setUnitDraft] = useState<string | null>(null);
   const [savingUnit, setSavingUnit] = useState(false);
-  const actionOpen = po.status === "Requested" || po.status === "Sourcing";
+  const actionOpen = rows.some((r) => r.status === "Requested" || r.status === "Sourcing");
   // The agreed unit price lives on the PO, not on the shelf: a buy of one part
   // can be negotiated at a different figure than the last delivery left behind.
   const saveUnitPrice = async () => {
@@ -377,7 +437,7 @@ function PoCard({
     <div className="flex flex-col rounded-[12px] border border-[#E2E5E9] bg-white p-3">
       <div className="flex items-center justify-between gap-2">
         <p className="text-[12.5px] font-semibold tracking-[0.4px] text-[#1B2432]">
-          {dateOf(po.date)} • PO-{po.id.substring(0, 6).toUpperCase()}
+          {dateOf(po.date)} • {poReference(po)}
         </p>
         <div className="flex items-center gap-1.5">
           <StatusPill label={pill.label} tone={pill.tone} />
@@ -397,7 +457,23 @@ function PoCard({
       <p className="mt-1 text-[12px] text-[#5C6470]">
         Requested by:&nbsp;
         <span className="font-medium text-[#1B2432]">{po.requestedBy || "Store desk"}</span>
+        {po.truckReg ? (
+          <span className="ml-2 font-medium text-[#1B2432]">· {po.truckReg}</span>
+        ) : null}
+        {rows.length > 1 ? (
+          <span className="ml-2 text-[#8A94A3]">· {rows.length} items</span>
+        ) : null}
       </p>
+
+      {/* WHY IT WAS DECLINED — the store used to be left guessing. */}
+      {po.decisionNote && ["Rejected", "Queried"].includes(po.status) ? (
+        <div className="mt-2 rounded-[8px] border border-[#F3D6D6] bg-[#FDECEC] px-3 py-2">
+          <p className="text-[12px] font-semibold text-[#B42318]">
+            {po.status === "Rejected" ? "Declined by Procurement:" : "Queried — check with Procurement:"}
+          </p>
+          <p className="mt-0.5 text-[12px] leading-[16px] text-[#7A1D14]">{po.decisionNote}</p>
+        </div>
+      ) : null}
 
       {po.note && (
         <div className="mt-2 rounded-[8px] bg-[#F7F8FA] px-3 py-2">

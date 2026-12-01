@@ -569,7 +569,7 @@ export function GroundingDialog({
       role="dialog"
       aria-modal="true"
       aria-label={`Expected resolution for ${asset.label}`}
-      onClick={onClose}
+      // Outside clicks no longer dismiss this form: typed work is lost.
     >
       <div
         className="w-full max-w-[480px] overflow-hidden rounded-[12px] bg-white shadow-xl"
@@ -641,7 +641,11 @@ export function MaintenanceCompleteDialog({
 }: {
   asset: CheckAsset;
   onClose: () => void;
-  onConfirm: (notes: string) => void;
+  /** The sign-off carries the record the maintenance log prints. */
+  onConfirm: (
+    notes: string,
+    details?: { odometer: string; diagnosis: string; actionTaken: string },
+  ) => void;
   busy: boolean;
   /**
    * "signoff" is the Head of Engineering closing a finished repair.
@@ -651,6 +655,9 @@ export function MaintenanceCompleteDialog({
   mode?: "signoff" | "override";
 }) {
   const [notes, setNotes] = useState("");
+  const [odometer, setOdometer] = useState("");
+  const [diagnosis, setDiagnosis] = useState("");
+  const [actionTaken, setActionTaken] = useState("");
   const override = mode === "override";
   return (
     <div
@@ -658,23 +665,62 @@ export function MaintenanceCompleteDialog({
       role="dialog"
       aria-modal="true"
       aria-label={`Return ${asset.label} to available`}
-      onClick={onClose}
+      // Outside clicks no longer dismiss this form: typed work is lost.
     >
       <div
         className="w-full max-w-[480px] overflow-hidden rounded-[12px] bg-white shadow-xl"
         onClick={(e) => e.stopPropagation()}
       >
         <div className="bg-[#1B2432] px-5 py-4">
-          <h3 className="text-[17px] font-semibold text-white">
-            {override ? "Make Available (override)" : "Repair Complete"}
-          </h3>
+          <h3 className="text-[17px] font-semibold text-white">Make Available</h3>
           <p className="text-[12px] text-white/60">
             {override
-              ? `${asset.label} • Transport Manager releases the truck ahead of its parts`
-              : `${asset.label} • maintenance confirms the repair is done`}
+              ? `${asset.label} • parts go to Procurement, who put them to the Transport Manager`
+              : `${asset.label} • the repair is recorded and the truck is freed`}
           </p>
         </div>
         <div className="flex flex-col gap-3 px-5 py-5">
+          {!override ? (
+            <>
+              <label className="flex flex-col gap-1.5">
+                <span className="text-[14px] font-medium text-[#141A1F]">Odometer Reading</span>
+                <input
+                  type="number"
+                  min={0}
+                  inputMode="numeric"
+                  value={odometer}
+                  onChange={(e) => setOdometer(e.target.value)}
+                  placeholder="e.g. 248500"
+                  className="h-10 w-full rounded border border-[#1B2432] px-3 text-[14px] text-[#141A1F] outline-none"
+                />
+                <span className="-mt-1 text-[11.5px] text-[#5C6470]">
+                  The mileage on the truck as the repair closes — the log reads it off this.
+                </span>
+              </label>
+              <label className="flex flex-col gap-1.5">
+                <span className="text-[14px] font-medium text-[#141A1F]">
+                  Mechanic&apos;s Diagnosis
+                </span>
+                <textarea
+                  value={diagnosis}
+                  onChange={(e) => setDiagnosis(e.target.value)}
+                  rows={2}
+                  placeholder="Worn brake linings on the rear axle, drums scored."
+                  className="w-full rounded border border-[#1B2432] px-3 py-2 text-[14px] text-[#141A1F] outline-none"
+                />
+              </label>
+              <label className="flex flex-col gap-1.5">
+                <span className="text-[14px] font-medium text-[#141A1F]">Action Taken</span>
+                <textarea
+                  value={actionTaken}
+                  onChange={(e) => setActionTaken(e.target.value)}
+                  rows={2}
+                  placeholder="Replaced linings and both drums, adjusted the slack adjusters, road-tested."
+                  className="w-full rounded border border-[#1B2432] px-3 py-2 text-[14px] text-[#141A1F] outline-none"
+                />
+              </label>
+            </>
+          ) : null}
           <label className="flex flex-col gap-1.5">
             <span className="text-[14px] font-medium text-[#141A1F]">
               {override ? "Reason for the override" : "Maintenance Completion Notes"}
@@ -692,8 +738,8 @@ export function MaintenanceCompleteDialog({
             />
             {override ? (
               <p className="-mt-1 text-[11.5px] text-[#B26A00]">
-                The outstanding parts are marked Deferred and the workshop is told to fit them
-                at the truck's next visit.
+                The truck goes out now. The outstanding parts are raised with Procurement, which
+                sends them to the Transport Manager for approval.
               </p>
             ) : null}
           </label>
@@ -708,16 +754,15 @@ export function MaintenanceCompleteDialog({
             <button
               type="button"
               disabled={busy || (override && !notes.trim())}
-              onClick={() => onConfirm(notes.trim())}
+              onClick={() =>
+                onConfirm(
+                  notes.trim(),
+                  override ? undefined : { odometer, diagnosis, actionTaken },
+                )
+              }
               className="h-10 rounded bg-[#34C759] px-4 text-[14px] font-medium text-white hover:bg-[#2cab4e] disabled:cursor-not-allowed disabled:opacity-60"
             >
-              {busy
-                ? override
-                  ? "Releasing…"
-                  : "Marking complete…"
-                : override
-                  ? "Confirm — Make Available"
-                  : "Confirm — Repair Complete"}
+              {busy ? "Releasing…" : "Confirm — Make Available"}
             </button>
           </div>
         </div>

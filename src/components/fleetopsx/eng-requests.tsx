@@ -1,20 +1,36 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { ChevronLeft, ChevronRight, Minus, Plus, Trash2, Upload } from "lucide-react";
-import { authService, inventoryService } from "@/lib/fleetopsx/services";
+import { authService, inventoryService, lubricantService } from "@/lib/fleetopsx/services";
 import { liveCreateFuelRequest, liveSetFuelRequestStatus } from "@/lib/fleetopsx/live-api";
-import { truckLabel } from "@/lib/fleetopsx/engineering-helpers";
-import { formatDateLines } from "@/lib/fleetopsx/display-dates";
 import {
-  fuelBadge,
+  FuelDrawCard,
+  FuelReviewDialog,
+  engineeringDraws,
+  printRequestSlip,
+  qtyChipLabel,
+} from "@/components/fleetopsx/fuel-draws";
+import {
+  rolesCanReviewEngineering,
+  truckLabel,
+  truckRefLabel,
+} from "@/lib/fleetopsx/engineering-helpers";
+import {
   groupRequisitions,
-  hoeReviewableFuel,
   requisitionBadge,
   tmApprovable,
-  tmAuthorizableFuel,
   type RequestGroup,
 } from "@/lib/fleetopsx/request-status";
 import { cn } from "@/lib/utils";
+import { formatDateLines, formatTableDate } from "@/lib/fleetopsx/display-dates";
+
+/** " · 24 Nov 2026 14:32" beside a name — and nothing at all when the record has no time. */
+const stampBeside = (value?: string | null) => {
+  if (!value) return "";
+  const day = formatTableDate(value);
+  if (day === "\u2014") return "";
+  return ` \u00b7 ${day} ${formatDateLines(value).time}`;
+};
 import type {
   FuelRequest,
   InventoryItem,
@@ -23,6 +39,7 @@ import type {
   TruckTail,
 } from "@/lib/fleetopsx/types";
 import type { PartLine } from "./eng-checkup";
+import { ReturnedNote } from "./returned-note";
 
 export type RequestTarget = "Truck Head" | "Truck Tail" | "Workshop";
 
@@ -50,7 +67,7 @@ function Shell({
       role="dialog"
       aria-modal="true"
       aria-label={title}
-      onClick={onClose}
+      // Outside clicks no longer dismiss this form: typed work is lost.
     >
       <div
         className={cn(
@@ -696,7 +713,7 @@ export function GroupReviewDialog({
       );
       toast.success(
         approve
-          ? `${group.key} validated — sent to the Transfer Manager.`
+          ? `${group.key} validated — sent to the Transport Manager.`
           : `${group.key} declined.`,
       );
       onDone();
@@ -773,6 +790,8 @@ export function GroupReviewDialog({
           );
         })}
       </span>
+      {/* The workshop reads what it gave back before it approves or rejects. */}
+      <ReturnedNote lines={group.lines} />
       <div className="flex flex-wrap items-center justify-end gap-2">
         <button
           type="button"
@@ -826,13 +845,72 @@ export function EditRequestDialog({
     Object.fromEntries(group.lines.map((l) => [l.id, { part: l.part, quantity: l.quantity }])),
   );
   const [saving, setSaving] = useState(false);
+  const [confirmWithdraw, setConfirmWithdraw] = useState(false);
+  const [withdrawing, setWithdrawing] = useState(false);
+  /**
+   * PARTS THE MANAGER PUTS BACK OR TAKES OFF.
+   *
+   * A ticket is written on the workshop floor from memory, so a part is often
+   * missing and another is on it twice. Both corrections happen here, on the
+   * same ticket number, instead of a reject-and-raise-it-again round trip.
+   */
+  const [removed, setRemoved] = useState<string[]>([]);
+  const [added, setAdded] = useState<Array<{ part: string; quantity: number }>>([]);
+  const [draftPart, setDraftPart] = useState("");
+  const [draftQty, setDraftQty] = useState(1);
 
-  /** A line the store has already worked is not ours to rewrite any more. */
-  const locked = (status: string) => !["Pending", "Awaiting Admin Approval"].includes(status);
+  /**
+   * A line the store has already worked is not ours to rewrite any more. The
+   * line is editable while it sits at the top of the chain — raised, not yet
+   * decided — which is where a wrong part or count is still the raiser's to fix.
+   */
+  const locked = (status: string) =>
+    !["Pending", "Awaiting HOE Review", "Awaiting Admin Approval"].includes(status);
+
+  /**
+   * IS THE ASK STILL OURS TO REWRITE? While a line sits before a decision the
+   * parts can be corrected; once the store holds the ticket, the list is history.
+   */
+  const openForEdit = group.lines.some((l) => !locked(l.status));
+
+  /** Every line still waiting on a decision — the only state a withdrawal is safe in. */
+  const withdrawable = group.lines.every((l) =>
+    ["Pending", "Awaiting HOE Review"].includes(l.status),
+  );
+
+  const withdraw = async () => {
+    setWithdrawing(true);
+    try {
+      const out = await inventoryService.withdrawRequisitionGroup(group.key);
+      toast.success(
+        out.released
+          ? `${group.key} withdrawn — ${out.truckReg} is back to Available and the Transport Manager has been told.`
+          : `${group.key} withdrawn and taken off the Transport Manager's queue${
+              out.releaseBlocked ? ` — ${out.truckReg} stays under maintenance because ${out.releaseBlocked}.` : "."
+            }`,
+      );
+      onDone();
+      onClose();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "The request was not withdrawn.");
+    } finally {
+      setWithdrawing(false);
+      setConfirmWithdraw(false);
+    }
+  };
 
   const save = async () => {
     setSaving(true);
     try {
+      // Parts taken off leave the ticket; parts added join it at the stage the
+      // ticket already sits at, so no approval it earned is lost.
+      for (const id of removed) await inventoryService.removeRequisitionLine(id);
+      for (const line of added) {
+        await inventoryService.addRequisitionLine(group.key, {
+          part: line.part,
+          quantity: line.quantity,
+        });
+      }
       for (const l of group.lines) {
         if (locked(l.status)) continue;
         const e = edits[l.id] ?? { part: l.part, quantity: l.quantity };
@@ -876,63 +954,189 @@ export function EditRequestDialog({
         />
       </span>
       <span className="flex flex-col gap-1.5">
-        <span className="text-[14px] font-semibold text-[#141A1F]">Parts and quantities</span>
-        {group.lines.map((l) => {
-          const e = edits[l.id] ?? { part: l.part, quantity: l.quantity };
-          const frozen = locked(l.status);
-          return (
-            <span key={l.id} className="flex flex-col gap-1">
-              <span className="grid grid-cols-[1fr_96px] items-center gap-2 rounded border border-[#E2E5E9] px-2.5 py-2">
-                <input
-                  value={e.part}
-                  disabled={frozen}
-                  onChange={(ev) => setEdits((p) => ({ ...p, [l.id]: { ...e, part: ev.target.value } }))}
-                  aria-label="Part name"
-                  className="h-9 rounded border border-[#E2E5E9] px-2 text-[13px] outline-none focus:border-[#1B2432] disabled:bg-[#F7F8FA] disabled:text-[#8E95A1]"
-                />
-                <span className="flex h-9 items-center justify-between rounded border border-[#E2E5E9] px-1">
-                  <button
-                    type="button"
-                    aria-label="Decrease quantity"
+        <span className="flex flex-wrap items-baseline justify-between gap-2">
+          <span className="text-[14px] font-semibold text-[#141A1F]">Parts and quantities</span>
+          {openForEdit ? (
+            <span className="text-[12px] text-[#8E95A1]">
+              Add the part the workshop missed, or take off what it does not need.
+            </span>
+          ) : null}
+        </span>
+        {group.lines
+          .filter((l) => !removed.includes(l.id))
+          .map((l) => {
+            const e = edits[l.id] ?? { part: l.part, quantity: l.quantity };
+            const frozen = locked(l.status);
+            // The last part cannot be taken off: an empty ticket is a deleted
+            // request, and that route also hands the truck back.
+            const lastOne = group.lines.length - removed.length + added.length <= 1;
+            return (
+              <span key={l.id} className="flex flex-col gap-1">
+                <span className="grid grid-cols-[1fr_96px_32px] items-center gap-2 rounded border border-[#E2E5E9] px-2.5 py-2">
+                  <input
+                    value={e.part}
                     disabled={frozen}
-                    className="grid size-7 place-items-center rounded hover:bg-[#F1F2F4] disabled:opacity-40"
-                    onClick={() =>
-                      setEdits((p) => ({
-                        ...p,
-                        [l.id]: { ...e, quantity: Math.max(1, e.quantity - 1) },
-                      }))
-                    }
-                  >
-                    <Minus className="size-3.5" />
-                  </button>
-                  <span className="text-[13px] font-semibold tabular-nums">
-                    {e.quantity.toLocaleString("en-NG")}
+                    onChange={(ev) => setEdits((p) => ({ ...p, [l.id]: { ...e, part: ev.target.value } }))}
+                    aria-label="Part name"
+                    className="h-9 rounded border border-[#E2E5E9] px-2 text-[13px] outline-none focus:border-[#1B2432] disabled:bg-[#F7F8FA] disabled:text-[#8E95A1]"
+                  />
+                  <span className="flex h-9 items-center justify-between rounded border border-[#E2E5E9] px-1">
+                    <button
+                      type="button"
+                      aria-label="Decrease quantity"
+                      disabled={frozen}
+                      className="grid size-7 place-items-center rounded hover:bg-[#F1F2F4] disabled:opacity-40"
+                      onClick={() =>
+                        setEdits((p) => ({ ...p, [l.id]: { ...e, quantity: Math.max(1, e.quantity - 1) } }))
+                      }
+                    >
+                      <Minus className="size-3.5" />
+                    </button>
+                    <span className="text-[13px] font-semibold tabular-nums">
+                      {e.quantity.toLocaleString("en-NG")}
+                    </span>
+                    <button
+                      type="button"
+                      aria-label="Increase quantity"
+                      disabled={frozen}
+                      className="grid size-7 place-items-center rounded hover:bg-[#F1F2F4] disabled:opacity-40"
+                      onClick={() =>
+                        setEdits((p) => ({ ...p, [l.id]: { ...e, quantity: Math.min(999, e.quantity + 1) } }))
+                      }
+                    >
+                      <Plus className="size-3.5" />
+                    </button>
                   </span>
                   <button
                     type="button"
-                    aria-label="Increase quantity"
-                    disabled={frozen}
-                    className="grid size-7 place-items-center rounded hover:bg-[#F1F2F4] disabled:opacity-40"
-                    onClick={() =>
-                      setEdits((p) => ({
-                        ...p,
-                        [l.id]: { ...e, quantity: Math.min(999, e.quantity + 1) },
-                      }))
+                    aria-label={`Remove ${l.part}`}
+                    title={
+                      lastOne
+                        ? "A request needs at least one part — delete the whole request instead."
+                        : "Take this part off the request"
                     }
+                    disabled={frozen || lastOne}
+                    onClick={() => setRemoved((p) => [...p, l.id])}
+                    className="grid size-8 place-items-center rounded text-[#8E95A1] hover:bg-[#FEF2F1] hover:text-[#ED351D] disabled:opacity-30"
                   >
-                    <Plus className="size-3.5" />
+                    <Trash2 className="size-4" />
                   </button>
                 </span>
+                {frozen ? (
+                  <span className="text-[12px] text-[#8E95A1]">
+                    {l.part} — already {l.status === "Released" ? "handed over by the store" : l.status.toLowerCase()}; not editable here.
+                  </span>
+                ) : null}
               </span>
-              {frozen ? (
-                <span className="text-[12px] text-[#8E95A1]">
-                  {l.part} — already {l.status === "Released" ? "handed over by the store" : l.status.toLowerCase()}; not editable here.
-                </span>
-              ) : null}
+            );
+          })}
+        {added.map((a, i) => (
+          <span
+            key={`new-${i}`}
+            className="grid grid-cols-[1fr_96px_32px] items-center gap-2 rounded border border-[#2ECC71]/50 bg-[#F4FCF6] px-2.5 py-2"
+          >
+            <span className="truncate text-[13px] font-medium text-[#1B2432]">{a.part}</span>
+            <span className="grid h-9 place-items-center rounded border border-[#E2E5E9] bg-white text-[13px] font-semibold tabular-nums">
+              {a.quantity.toLocaleString("en-NG")}
             </span>
-          );
-        })}
+            <button
+              type="button"
+              aria-label={`Remove ${a.part}`}
+              onClick={() => setAdded((p) => p.filter((_, j) => j !== i))}
+              className="grid size-8 place-items-center rounded text-[#8E95A1] hover:bg-[#FEF2F1] hover:text-[#ED351D]"
+            >
+              <Trash2 className="size-4" />
+            </button>
+          </span>
+        ))}
+        {openForEdit ? (
+          <span className="grid grid-cols-[1fr_96px_72px] items-center gap-2 rounded border border-dashed border-[#C4CAD2] px-2.5 py-2">
+            <input
+              value={draftPart}
+              onChange={(e) => setDraftPart(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key !== "Enter") return;
+                const part = draftPart.trim();
+                if (!part) return;
+                setAdded((p) => [...p, { part, quantity: draftQty }]);
+                setDraftPart("");
+                setDraftQty(1);
+              }}
+              placeholder="Add a part — e.g. 15mm Socket"
+              aria-label="New part name"
+              className="h-9 rounded border border-[#E2E5E9] px-2 text-[13px] outline-none focus:border-[#1B2432]"
+            />
+            <input
+              type="number"
+              min={1}
+              max={999}
+              value={draftQty}
+              onChange={(e) => setDraftQty(Math.min(999, Math.max(1, Number(e.target.value) || 1)))}
+              aria-label="New part quantity"
+              className="h-9 rounded border border-[#E2E5E9] px-2 text-center text-[13px] font-semibold tabular-nums outline-none focus:border-[#1B2432]"
+            />
+            <button
+              type="button"
+              disabled={!draftPart.trim()}
+              onClick={() => {
+                const part = draftPart.trim();
+                if (!part) return;
+                setAdded((p) => [...p, { part, quantity: draftQty }]);
+                setDraftPart("");
+                setDraftQty(1);
+              }}
+              className="h-9 rounded bg-[#1B2432] text-[13px] font-medium text-white hover:bg-[#2a3547] disabled:opacity-40"
+            >
+              Add part
+            </button>
+          </span>
+        ) : null}
       </span>
+      {withdrawable ? (
+        <div className="rounded-md border border-[#F3A69A]/70 bg-[#FEF2F1] px-3 py-2.5">
+          {confirmWithdraw ? (
+            <div className="flex flex-col gap-2">
+              <p className="text-[13px] font-medium text-[#B42318]">
+                Withdraw {group.key}? The request leaves the Transport Manager's queue and
+                the truck is handed back to Available when nothing else holds it in the yard.
+                This cannot be undone.
+              </p>
+              <div className="flex flex-wrap items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => setConfirmWithdraw(false)}
+                  className="h-9 rounded border border-[#D3D7DE] bg-white px-3 text-[13px] font-medium text-[#1B2432] hover:bg-[#F7F8FA]"
+                >
+                  Keep it
+                </button>
+                <button
+                  type="button"
+                  disabled={withdrawing}
+                  onClick={() => void withdraw()}
+                  className="h-9 rounded bg-[#ED351D] px-3 text-[13px] font-medium text-white hover:bg-[#d62e19] disabled:opacity-60"
+                >
+                  {withdrawing ? "Withdrawing…" : "Yes, delete the request"}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <p className="text-[12.5px] text-[#8A2B1E]">
+                Raised the wrong part, the wrong count or the wrong truck? Delete it here —
+                the Transport Manager is told and the truck is freed.
+              </p>
+              <button
+                type="button"
+                onClick={() => setConfirmWithdraw(true)}
+                className="h-9 shrink-0 rounded border border-[#ED351D] bg-white px-3 text-[13px] font-medium text-[#ED351D] hover:bg-[#FEF2F1]"
+              >
+                <Trash2 className="mr-1 inline size-3.5" />
+                Delete Request
+              </button>
+            </div>
+          )}
+        </div>
+      ) : null}
       <div className="flex flex-wrap items-center justify-end gap-2">
         <button
           type="button"
@@ -1004,17 +1208,35 @@ export function RequestsBoard({
   const [partsForm, setPartsForm] = useState(false);
   const [lubeForm, setLubeForm] = useState(false);
   const [reviewing, setReviewing] = useState<RequestGroup | null>(null);
+  /** The tank draw open in the HOE review dialog. */
+  const [reviewFuel, setReviewFuel] = useState<FuelRequest | null>(null);
   const [page, setPage] = useState(0);
   const [busy, setBusy] = useState<string | null>(null);
 
   const groups = useMemo(() => groupRequisitions(requisitions), [requisitions]);
-  const engFuel = useMemo(
-    () =>
-      fuel
-        .filter((f) => f.source === "Internal Use" && f.targetType)
-        .sort((a, b) => String(b.createdAt).localeCompare(String(a.createdAt))),
-    [fuel],
-  );
+  // THE SAME DRAWS THE ROUTE BOARD LISTS (shared rule, shared card): what the
+  // Head of Engineering still has to validate, and what he has cleared and the
+  // Transport Manager has not authorized yet. History stays off both boards.
+  const canReview = rolesCanReviewEngineering();
+  const engFuel = useMemo(() => engineeringDraws(fuel, canReview), [fuel, canReview]);
+
+  // The bulk tank behind the "Available Stock" column.
+  const [tankStock, setTankStock] = useState<Record<string, number>>({});
+  useEffect(() => {
+    let live = true;
+    lubricantService
+      .overview()
+      .then((o: any) => {
+        if (!live) return;
+        const next: Record<string, number> = {};
+        for (const s of o?.stocks ?? []) next[String(s.fuelType)] = Number(s.quantity ?? 0);
+        setTankStock(next);
+      })
+      .catch(() => undefined);
+    return () => {
+      live = false;
+    };
+  }, []);
 
   const stageRank = (s: string) =>
     s === "Awaiting HOE Review"
@@ -1081,25 +1303,30 @@ export function RequestsBoard({
     }
   };
 
-  const hoeFuel = async (r: FuelRequest, approve: boolean) => {
-    let reason = "";
-    if (!approve) {
+  /**
+   * The Head of Engineering's verdict — the same call, prompt and words as the
+   * authorization board's decideFuel, so the two boards cannot disagree about
+   * what "validated" or "declined" says.
+   */
+  const hoeFuel = async (r: FuelRequest, approve: boolean, typed?: string) => {
+    let reason = String(typed ?? "").trim();
+    if (!approve && !reason) {
       reason = (
         window.prompt(`Why is ${r.reference} declined? Attached to the record.`) ?? ""
       ).trim();
-      if (!reason) return;
+      if (!reason) return false;
     }
     setBusy(r.id);
     try {
       await inventoryService.hoeReviewFuelRequest(r.id, approve, reason);
       toast.success(
-        approve
-          ? `${r.reference} validated — sent to the Transfer Manager.`
-          : `${r.reference} declined.`,
+        approve ? `${r.reference} validated — sent to the TM desk.` : `${r.reference} declined.`,
       );
       onRefresh();
+      return true;
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "The review was not saved.");
+      toast.error(err instanceof Error ? err.message : "The decision was not saved.");
+      return false;
     } finally {
       setBusy(null);
     }
@@ -1109,10 +1336,23 @@ export function RequestsBoard({
     setBusy(r.id);
     try {
       await liveSetFuelRequestStatus(r.id, "Authorized");
-      toast.success(`${r.reference} authorised — the desk can dispense it.`);
+      toast.success(`${r.reference} authorized — the desk can dispense it.`);
       onRefresh();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Authorisation failed.");
+      toast.error(err instanceof Error ? err.message : "The decision was not saved.");
+    } finally {
+      setBusy(null);
+    }
+  };
+
+  const tmDeclineFuel = async (r: FuelRequest) => {
+    setBusy(r.id);
+    try {
+      await liveSetFuelRequestStatus(r.id, "Declined");
+      toast.success(`${r.reference} declined.`);
+      onRefresh();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "The decision was not saved.");
     } finally {
       setBusy(null);
     }
@@ -1246,7 +1486,12 @@ export function RequestsBoard({
                 <div key={g.key} className="rounded-[10px] border border-[#E2E5E9] bg-white p-4">
                   <div className="flex flex-wrap items-center justify-between gap-2">
                     <p className="text-[15px] font-semibold text-[#1B2432]">
-                      {g.truckReg === "WORKSHOP" ? "Workshop" : g.truckReg}
+                      {/* The Head of Engineering reads the cap number first: a
+                          plate alone does not tell him which truck it is. The
+                          API's stamp wins, so the label follows the register. */}
+                      {g.truckReg === "WORKSHOP"
+                        ? "Workshop"
+                        : g.truckLabel || truckRefLabel(g.truckReg, heads)}
                       <span className="ml-2 text-[12px] font-normal text-[#8E95A1]">
                         {g.key} • {g.targetType}
                       </span>
@@ -1269,10 +1514,12 @@ export function RequestsBoard({
                   <p className="mt-2 text-[13px] text-[#5C6470]">
                     Requested by:{" "}
                     <span className="font-medium text-[#1B2432]">{g.requestedBy || "—"}</span>
+                    <span className="text-[#6B7788]">{stampBeside(g.requestedAt)}</span>
                     {g.reviewedBy ? (
                       <span>
-                        {" "}
-                        • HOE: <span className="font-medium text-[#1B2432]">{g.reviewedBy}</span>
+                        {" · "}
+                        HOE: <span className="font-medium text-[#1B2432]">{g.reviewedBy}</span>
+                        <span className="text-[#6B7788]">{stampBeside(g.reviewedAt)}</span>
                       </span>
                     ) : null}
                   </p>
@@ -1300,6 +1547,8 @@ export function RequestsBoard({
                       </div>
                     ))}
                   </div>
+                  {/* What the workshop already gave back, and the credit. */}
+                  <ReturnedNote lines={g.lines} className="mt-2" />
                   <div className="mt-3 flex flex-wrap gap-2">
                     {hoe && canWork ? (
                       <>
@@ -1423,92 +1672,40 @@ export function RequestsBoard({
               No lubricant requests yet — raise one with Request Lubricant.
             </p>
           ) : (
-            engFuel.map((r) => {
-              const badge = fuelBadge(r);
-              const hoe = hoeReviewableFuel(r);
-              const tm = tmAuthorizableFuel(r) && r.status === "HOE Approved";
-              return (
-                <div key={r.id} className="rounded-[10px] border border-[#E2E5E9] bg-white p-4">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <p className="text-[15px] font-semibold text-[#1B2432]">
-                      {r.plateNumber === "WORKSHOP" ? "Workshop" : r.plateNumber || r.reference}
-                      <span className="ml-2 text-[12px] font-normal text-[#8E95A1]">
-                        {r.reference} • {r.targetType}
-                      </span>
-                    </p>
-                    <span
-                      className={cn(
-                        "rounded-full px-2.5 py-1 text-[11px] font-semibold",
-                        stagePill(badge.label),
-                      )}
-                    >
-                      {badge.label}
-                    </span>
-                  </div>
-                  <div className="mt-2 rounded-[6px] border border-[#E2E5E9] bg-[#F7F8FA] px-3 py-2 text-[13.5px] text-[#1B2432]">
-                    {r.fuelType} • {r.quantity.toLocaleString()} litres
-                  </div>
-                  {r.purpose ? (
-                    <div className="mt-2 rounded-[6px] border border-[#ED351D]/25 bg-[#FFF5F4] px-3 py-2">
-                      <p className="text-[11px] font-semibold uppercase tracking-[0.5px] text-[#ED351D]">
-                        Purpose:
-                      </p>
-                      <p className="text-[13.5px] text-[#1B2432]">{r.purpose}</p>
-                    </div>
-                  ) : null}
-                  <p className="mt-2 text-[13px] text-[#5C6470]">
-                    Requested by:{" "}
-                    <span className="font-medium text-[#1B2432]">{r.requestedBy}</span>
-                    {r.reviewedBy ? (
-                      <span>
-                        {" "}
-                        • HOE: <span className="font-medium text-[#1B2432]">{r.reviewedBy}</span>
-                      </span>
-                    ) : null}
-                    <span> • {formatDateLines(r.createdAt).date}</span>
-                  </p>
-                  <div className="mt-3 flex flex-wrap gap-2">
-                    {hoe && canWork ? (
-                      <>
-                        <button
-                          type="button"
-                          disabled={busy === r.id}
-                          onClick={() => void hoeFuel(r, false)}
-                          className="h-9 rounded bg-[#ED351D] px-3.5 text-[13px] font-medium text-white hover:bg-[#d62e19] disabled:opacity-60"
-                        >
-                          Reject
-                        </button>
-                        <button
-                          type="button"
-                          disabled={busy === r.id}
-                          onClick={() => void hoeFuel(r, true)}
-                          className="h-9 rounded bg-[#34C759] px-3.5 text-[13px] font-medium text-white hover:bg-[#2cab4e] disabled:opacity-60"
-                        >
-                          {busy === r.id ? "Saving…" : "Review and Approve"}
-                        </button>
-                      </>
-                    ) : null}
-                    {tm && canTM ? (
-                      <button
-                        type="button"
-                        disabled={busy === r.id}
-                        onClick={() => void tmAuthorizeFuel(r)}
-                        className="h-9 rounded bg-[#34C759] px-3.5 text-[13px] font-medium text-white hover:bg-[#2cab4e] disabled:opacity-60"
-                      >
-                        {busy === r.id ? "Authorising…" : "Authorise — Send to Desk"}
-                      </button>
-                    ) : null}
-                    {!hoe && !tm ? (
-                      <span className="text-[12.5px] text-[#8E95A1]">
-                        {r.status === "Declined"
-                          ? "Declined — see the record note."
-                          : "With the fuel desk — dispensing happens at Lubricant Disbursal."}
-                      </span>
-                    ) : null}
-                  </div>
-                </div>
-              );
-            })
+            engFuel.map((r) => (
+              <FuelDrawCard
+                key={r.id}
+                row={r}
+                tankStock={tankStock}
+                busy={busy === r.id}
+                // Same seat, same gate as the route board: the Head of
+                // Engineering validates, the Transport Manager authorizes.
+                canReview={canReview}
+                canAuthorize={canTM}
+                // The dialog, not a confirm(): same review the parts desk gives.
+                onReview={() => setReviewFuel(r)}
+                // Reject records the right decision for the stage: the HOE
+                // declines the ask, the TM declines the validated draw.
+                onReject={() => void (canReview ? hoeFuel(r, false) : tmDeclineFuel(r))}
+                onAuthorize={() => void tmAuthorizeFuel(r)}
+                onPrint={() =>
+                  printRequestSlip(
+                    `${r.reference} — ${r.fuelType}`,
+                    `Requested by ${r.requestedBy || "\u2014"}${r.reviewedBy ? ` • Approved by ${r.reviewedBy}` : ""} • ${r.truckLabel || (r.plateNumber === "WORKSHOP" ? "Workshop" : r.plateNumber || "\u2014")} • ${String(r.createdAt).slice(0, 10)}`,
+                    r.purpose || "",
+                    [
+                      [
+                        r.fuelType,
+                        qtyChipLabel(r.quantity, r.fuelType),
+                        tankStock[r.fuelType] != null
+                          ? qtyChipLabel(Number(tankStock[r.fuelType]), r.fuelType)
+                          : "\u2014",
+                      ],
+                    ],
+                  )
+                }
+              />
+            ))
           )}
         </>
       )}
@@ -1536,6 +1733,19 @@ export function RequestsBoard({
           group={reviewing}
           onClose={() => setReviewing(null)}
           onDone={onRefresh}
+        />
+      ) : null}
+      {reviewFuel ? (
+        <FuelReviewDialog
+          row={reviewFuel}
+          busy={busy === reviewFuel.id}
+          onClose={() => setReviewFuel(null)}
+          onValidate={async () => {
+            if (await hoeFuel(reviewFuel, true)) setReviewFuel(null);
+          }}
+          onDecline={async (reason) => {
+            if (await hoeFuel(reviewFuel, false, reason)) setReviewFuel(null);
+          }}
         />
       ) : null}
     </div>

@@ -196,6 +196,8 @@ const movementTone = (kind: InventoryMovement["kind"]): DeptTone => {
       return "green";
     case "Issue":
       return "blue";
+    case "Return":
+      return "green";
     case "Write-off":
       return "red";
     default:
@@ -230,6 +232,8 @@ export function buildPartsOversight(input: {
   });
 
   const issues = movements.filter((m) => m.kind === "Issue" && inPeriod(m.actedAt, range));
+  /** Parts walked back to the store: consumption nets down by these. */
+  const returns = movements.filter((m) => m.kind === "Return" && inPeriod(m.actedAt, range));
   const purchases = movements.filter((m) => m.kind === "Purchase" && inPeriod(m.actedAt, range));
 
   /* -------------------------------------------------------- the shelf ----- */
@@ -240,6 +244,12 @@ export function buildPartsOversight(input: {
     entry.units += Math.abs(m.quantity);
     entry.value += Math.abs(m.value ?? 0);
     issuedByItem.set(m.itemId, entry);
+  }
+  for (const m of returns) {
+    const entry = issuedByItem.get(m.itemId);
+    if (!entry) continue;
+    entry.units -= Math.abs(m.quantity);
+    entry.value -= Math.abs(m.value ?? 0);
   }
   const purchasedByItem = new Map<string, { units: number; value: number }>();
   for (const m of purchases) {
@@ -460,7 +470,7 @@ export function buildPartsOversight(input: {
   /* ---------------------------------------------- the checkout ledger ---- */
 
   const issueLedger = movements
-    .filter((m) => m.kind === "Issue")
+    .filter((m) => m.kind === "Issue" || m.kind === "Return")
     .map(readRow)
     .sort((a, b) => (a.actedAt < b.actedAt ? 1 : -1));
 
@@ -475,8 +485,13 @@ export function buildPartsOversight(input: {
     },
     idle: { value: idleValue, lines: idleLines.length, list: idleLines },
     consumption: {
-      units: issues.reduce((total, m) => total + Math.abs(m.quantity), 0),
-      value: Math.round(issues.reduce((total, m) => total + Math.abs(m.value ?? 0), 0)),
+      units:
+        issues.reduce((total, m) => total + Math.abs(m.quantity), 0) -
+        returns.reduce((total, m) => total + Math.abs(m.quantity), 0),
+      value: Math.round(
+        issues.reduce((total, m) => total + Math.abs(m.value ?? 0), 0) -
+          returns.reduce((total, m) => total + Math.abs(m.value ?? 0), 0),
+      ),
       events: issues.length,
       byTruck,
       byPart,

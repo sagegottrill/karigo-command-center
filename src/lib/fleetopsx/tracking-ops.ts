@@ -92,6 +92,8 @@ export type LocationCheckpoint = {
   location: string;
   leg: TrackingLeg;
   at: string;
+  /** The person who logged it — Tracking desk or the partner's loader. */
+  loggedBy?: string | null;
 };
 
 /** Case/space/punctuation-insensitive key so "Babangida.1" matches "babangida 1". */
@@ -167,6 +169,8 @@ export type StageDot = {
   label: string;
   /** When it was logged (undefined while still outstanding). */
   at?: string;
+  /** Who confirmed it, so the history names the person, not just the hour. */
+  by?: string | null;
   logged: boolean;
 };
 
@@ -188,7 +192,7 @@ export function stageDots(
     .sort((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime());
 
   if (stage !== "Loading" || sites.length === 0) {
-    return forStage.map((cp) => ({ key: cp.id, label: cp.location, at: cp.at, logged: true }));
+    return forStage.map((cp) => ({ key: cp.id, label: cp.location, at: cp.at, by: cp.loggedBy, logged: true }));
   }
 
   const claimed = new Set<string>();
@@ -201,13 +205,14 @@ export function stageDots(
       key: `${key || "site"}-${i}`,
       label: site,
       at: hit?.at,
+      by: hit?.loggedBy,
       logged: Boolean(hit),
     };
   });
 
   const extras = forStage
     .filter((cp) => !claimed.has(cp.id))
-    .map((cp) => ({ key: cp.id, label: cp.location, at: cp.at, logged: true }));
+    .map((cp) => ({ key: cp.id, label: cp.location, at: cp.at, by: cp.loggedBy, logged: true }));
 
   return [...siteDots, ...extras];
 }

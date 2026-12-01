@@ -1,6 +1,9 @@
 import { useEffect, useState } from "react";
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { CentralDashboard } from "@/components/fleetopsx/central-dashboard";
+// The Transport Manager's own Live Operations board — the director's frame,
+// fitted to the portal and clickable (owner word, 20 Nov 2026).
+import { LiveOpsBoard } from "@/components/fleetopsx/live-ops-board";
 import {
   AccountantDashboard,
   EngineerDashboard,
@@ -104,6 +107,15 @@ function Dashboard() {
   // Every role's dashboard stays live: 10s poll (+ focus / tab-visible) so new
   // trips, fleet moves and approvals appear without a manual refresh.
   useAutoRefresh(() => {
+    /*
+     * The Central Dashboard reads /dashboard/overview itself (it owns a 10s
+     * poll with the paperwork, tails and pump ledgers that hang off it). Polling
+     * the same 1.8 MB here as well doubled the board's traffic every tick and
+     * nothing was reading the copy — that board renders from its own state.
+     */
+    const roles = authService.getRoles();
+    const activeRole = getActiveRole(roles);
+    if (activeRole === "Transport Manager" || activeRole === "Platform Admin") return;
     void dashboardService
       .getOverview()
       .then((overview) => {
@@ -134,7 +146,12 @@ function Dashboard() {
   // Department switch (header dropdown) — among the roles assigned to this user.
   const active = getActiveRole(authService.getRoles());
   const has = (r: string) => active === r;
-  if (has("Transport Manager") || has("Platform Admin")) return <CentralDashboard data={data} />;
+  // THE TRANSPORT MANAGER'S OVERVIEW IS THE LIVE OPERATIONS BOARD (owner word,
+  // 20 Nov 2026): the same four desks and trajectory the Fleet Director reads on
+  // the wall, with every card opening its rows. The old Central Dashboard stays
+  // for the Platform Admin's oversight seat; the TM no longer lands on it.
+  if (has("Transport Manager")) return <LiveOpsBoard />;
+  if (has("Platform Admin")) return <CentralDashboard data={data} />;
   if (has("Fleet Operations")) return <FleetManagerDashboard {...data} />;
   // FLEET FIELD OPS lands on the registry (role-home) but keeps a dashboard
   // view of the yard when it opens the app root — the same fleet lens, without

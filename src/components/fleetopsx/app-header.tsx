@@ -35,7 +35,11 @@ import { hardLogout } from "@/lib/fleetopsx/session";
 import { NAV } from "./app-sidebar";
 import { toast } from "sonner";
 import { Route as RootRoute } from "../../routes/__root";
-import { departmentPortal, type DepartmentKey } from "@/components/fleetopsx/department-sidebar";
+import {
+  departmentPortal,
+  departmentPortalFor,
+  type DepartmentKey,
+} from "@/components/fleetopsx/department-sidebar";
 import { useLiveBadges } from "@/lib/fleetopsx/use-live-badges";
 
 function isAdminPortalPath(pathname: string) {
@@ -181,6 +185,17 @@ export function AppHeader({
     const fleetOps =
       !gateSecurity && !trackingOps && !loadingOps && !lubricantOps && !fieldOps &&
       (forceFleetOps || isFleetOpsPortalPath(pathname));
+    /*
+     * WHAT THIS SEAT IS CALLED.
+     *
+     * /notifications, /dispatch and the registry belong to the Fleet Ops lane by
+     * PATH, so every other seat that walks onto them borrowed its title too — the
+     * Transport Manager's own notification page announced "Fleet Operations
+     * Portal". Those paths are the manager's as much as Fleet Ops'; the title
+     * names the seat reading it.
+     */
+    const fleetOpsTitle =
+      activeRole && activeRole !== "Fleet Operations" ? `${activeRole} Portal` : "Fleet Operations Portal";
     const initials = mounted && currentUser?.initials ? currentUser.initials : "";
 
     /*
@@ -250,7 +265,7 @@ export function AppHeader({
     // A department portal (HR / Engineering) replaces every other chrome — its
     // own title, its own subtitle, nothing of the manager's.
     if (forceDepartment) {
-      const portal = departmentPortal(forceDepartment);
+      const portal = departmentPortalFor(forceDepartment, authService.getRoles());
       return departmentHeader(portal.title);
     }
 
@@ -429,7 +444,7 @@ export function AppHeader({
         <>
           {/* Figma FO mobile header bar (390) */}
           <header className="sticky top-0 z-30 flex items-center justify-between border-b border-[#344256] bg-[#1B2432] px-4 py-3.5 md:hidden">
-            <p className="text-[16px] font-semibold text-white">Fleet Operations Portal</p>
+            <p className="text-[16px] font-semibold text-white">{fleetOpsTitle}</p>
             <button
               type="button"
               aria-label="Account menu"
@@ -443,7 +458,7 @@ export function AppHeader({
           {/* Desktop FO portal title */}
           <header className="sticky top-0 z-30 hidden w-full items-end justify-between bg-white px-5 pb-2.5 pt-5 shadow-[0px_1px_2px_0px_rgba(0,0,0,0.3),0px_2px_6px_2px_rgba(0,0,0,0.15)] md:flex">
             <div className="flex min-w-0 flex-col gap-[5px]">
-              <h1 className="text-[24px] font-medium leading-8 text-[#1B2432]">Fleet Operations Portal</h1>
+              <h1 className="text-[24px] font-medium leading-8 text-[#1B2432]">{fleetOpsTitle}</h1>
             </div>
             <div className="flex items-center gap-3">
               <NotificationPopover triggerClassName="relative grid h-9 w-9 place-items-center rounded-full bg-white text-[#141a1f] shadow-[0_1px_2px_rgba(0,0,0,0.04)] ring-1 ring-[#e2e5e9] transition-colors hover:bg-black/[0.03] active:scale-[0.97]">

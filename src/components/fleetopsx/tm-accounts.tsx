@@ -125,12 +125,15 @@ const capOf = (heads: TruckHead[], plate: string) => {
 function movementRows(heads: TruckHead[], movements: InventoryMovement[]): IndirectRow[] {
   const rows: IndirectRow[] = [];
   for (const line of movements) {
-    if (line.kind !== "Purchase" && line.kind !== "Issue") continue;
+    if (line.kind !== "Purchase" && line.kind !== "Issue" && line.kind !== "Return") continue;
     const value = Math.abs(Number(line.value ?? 0));
     const fallback = Math.abs(Number(line.quantity ?? 0) * Number(line.unitCost ?? 0));
     const amount = value > 0 ? value : fallback;
     if (!(amount > 0)) continue;
-    const category = classifyStoreLine(`${line.itemName} ${line.sku}`);
+    // What the store recorded wins over what the name looks like.
+    const category = classifyStoreLine(
+      `${(line as any).costCategory ?? ""} ${line.itemName} ${line.sku}`,
+    );
     if (line.kind === "Purchase") {
       rows.push({
         id: `mv-${line.id}`,
@@ -143,6 +146,19 @@ function movementRows(heads: TruckHead[], movements: InventoryMovement[]): Indir
         amount,
         date: line.actedAt,
         source: "Store Purchase",
+      });
+    } else if (line.kind === "Return") {
+      // Walked back to the store unused: the credit that takes the part off the
+      // truck's indirect cost, at exactly the value it was charged.
+      rows.push({
+        id: `mv-${line.id}`,
+        category,
+        label: `${line.itemName} returned from ${line.truckReg?.trim() || "the floor"}`,
+        detail: `Returned to the store${line.note ? ` · ${line.note}` : ""}`,
+        truck: capOf(heads, line.truckReg ?? ""),
+        amount: -amount,
+        date: line.actedAt,
+        source: "Store Return",
       });
     } else {
       rows.push({

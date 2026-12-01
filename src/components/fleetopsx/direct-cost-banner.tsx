@@ -1,4 +1,10 @@
-import { DIRECT_COST_CATEGORIES, lubricantCostOf, money, type CostSheet } from "@/lib/fleetopsx/direct-costs";
+import {
+  DIRECT_COST_CATEGORIES,
+  extrasOf,
+  lubricantCostOf,
+  money,
+  type CostSheet,
+} from "@/lib/fleetopsx/direct-costs";
 
 /**
  * The navy banner both sides of the money open with: what the day's dispatches
@@ -19,12 +25,15 @@ export function DirectCostBanner({
   subtitle,
   sheets,
   hideLubricant = false,
+  totalLabel = "Total Direct Commitments",
 }: {
   /** One line saying which dispatches are being totalled. */
   subtitle: string;
   sheets: CostSheet[];
   /** Accounts view: no diesel card, diesel excluded from the total. */
   hideLubricant?: boolean;
+  /** What the headline counts — the scope, said out loud, where it differs. */
+  totalLabel?: string;
 }) {
   const byCategory = [
     // Diesel first — it is usually the biggest line and the reason the old
@@ -45,6 +54,27 @@ export function DirectCostBanner({
       ...category,
       total: sheets.reduce((sum, sheet) => sum + Number(sheet[category.key] ?? 0), 0),
     })),
+    /*
+     * LINES THE DESK ADDED (18 Nov 2026). These are part of what a dispatch
+     * costs — every row's Total Cost counts them — but the banner used to add
+     * only the six committed categories, so the headline sat below the sum of
+     * the sheets and nobody could say which figure was the money. The card
+     * appears only when such a line exists, so the six-category board keeps its
+     * shape on a day with none.
+     */
+    ...(sheets.some((sheet) => extrasOf(sheet).length > 0)
+      ? [
+          {
+            label: "Added lines",
+            key: "extrasTotal",
+            total: sheets.reduce(
+              (sum, sheet) =>
+                sum + extrasOf(sheet).reduce((line, l) => line + Number(l.amount ?? 0), 0),
+              0,
+            ),
+          },
+        ]
+      : []),
   ];
   const total = byCategory.reduce((sum, category) => sum + category.total, 0);
 
@@ -59,7 +89,7 @@ export function DirectCostBanner({
         </div>
         <div className="flex flex-col items-end gap-0.5">
           <span className="text-[11px] font-semibold uppercase tracking-[0.4px] text-[#9CA3AF]">
-            Total Direct Commitments
+            {totalLabel}
           </span>
           <span className="text-[20px] font-semibold tabular-nums text-[#2BB673]">
             {money(total)}

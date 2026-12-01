@@ -20,6 +20,8 @@ import { PrismaClient } from '@prisma/client';
 
 const API = 'http://127.0.0.1:3001';
 const prisma = new PrismaClient();
+// Fixture cleanup: any notification this run produced is test data too.
+const TEST_STARTED = new Date();
 const GHOST = '00000000-0000-4000-8000-00000000dead';
 
 const tokenOf = (u) =>
@@ -138,5 +140,6 @@ if (partner) {
 const all = [...holes, ...partnerHoles];
 console.log('\n' + (all.length ? `${all.length} SEAT(S) REACHED A DESK THEY DO NOT OWN` : 'every outsider was refused on every desk'));
 for (const h of all) console.log(' - ' + h);
+await prisma.notification.deleteMany({ where: { createdAt: { gte: TEST_STARTED } } }).catch(() => {});
 await prisma.$disconnect();
 process.exit(all.length ? 1 : 0);

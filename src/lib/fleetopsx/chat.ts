@@ -117,6 +117,13 @@ export const chatService = {
         body: JSON.stringify({ body }),
       }),
     ),
+  /**
+   * EXECUTIVE BROADCAST — one-way announcement to every active account
+   * (Module 8). The API refuses anyone but the Transport Manager and Platform
+   * Admin; the button is drawn on the same rule.
+   */
+  broadcast: (title: string, body: string) =>
+    fetchApi("/broadcasts", { method: "POST", body: JSON.stringify({ title, body }) }),
   markRead: (conversationId: string) =>
     fetchApi(`/conversations/${conversationId}`, {
       method: "PATCH",

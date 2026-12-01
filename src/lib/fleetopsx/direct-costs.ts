@@ -1,5 +1,5 @@
 import { displayCapPlateFromTrip } from "./display-ids";
-import { formatMoney } from "./lubricant";
+import { formatMoney, statusIsReleased } from "./lubricant";
 import type { Trip } from "./types";
 
 /**
@@ -74,6 +74,24 @@ export type Disbursement = {
   by?: string;
 };
 
+/**
+ * A TANK DRAW TIED TO THIS DISPATCH (17 Nov 2026).
+ *
+ * A driver out on a load asks the yard for extra diesel; Fleet Operations raises
+ * the draw against that truck head, and when the desk pours it the litres and
+ * the money are written here. It is fuel the haul actually burned, so it is part
+ * of the dispatch's direct cost — never a yard expense that belongs to nobody.
+ */
+export type FuelDraw = {
+  ref: string;
+  fuelType: string;
+  litres: number;
+  cost: number;
+  plate?: string;
+  at?: string;
+  by?: string;
+};
+
 /** The Transport Manager's endorsement of the cost sheet. */
 export type VoucherDecision = {
   status?: string;
@@ -97,6 +115,8 @@ export type CostSheet = Partial<Record<DirectCostKey, number>> & {
   /** Server-stamped record of who closed the dispatch (RETURN-AUDIT). */
   returnedBy?: { by?: string; role?: string; at?: string; note?: string; via?: string } | null;
   extras?: ExtraCost[];
+  /** Diesel/gas actually drawn for THIS dispatch's truck (see FuelDraw). */
+  fuelDraws?: FuelDraw[];
   voucher?: VoucherDecision;
   disbursement?: Disbursement;
 };
@@ -143,10 +163,25 @@ export function lubricantCostOf(sheet: CostSheet): number {
   return Number.isFinite(cost) && cost > 0 ? cost : 0;
 }
 
+/** What the desk pumped into this dispatch's truck, at the pump's own prices. */
+export const fuelDrawsTotal = (sheet: CostSheet) =>
+  (Array.isArray(sheet.fuelDraws) ? sheet.fuelDraws : []).reduce(
+    (total, draw) => total + Number(draw?.cost ?? 0),
+    0,
+  );
+
+/** The litres those draws put into the tank, so the sheet can name them. */
+export const fuelDrawsLitres = (sheet: CostSheet) =>
+  (Array.isArray(sheet.fuelDraws) ? sheet.fuelDraws : []).reduce(
+    (total, draw) => total + Number(draw?.litres ?? 0),
+    0,
+  );
+
 /** Everything the dispatch is owed: the six commitments, its diesel, any added line. */
 export const costTotal = (sheet: CostSheet) =>
   DIRECT_COST_CATEGORIES.reduce((total, c) => total + Number(sheet[c.key] ?? 0), 0) +
   lubricantCostOf(sheet) +
+  fuelDrawsTotal(sheet) +
   extrasOf(sheet).reduce((total, line) => total + Number(line.amount ?? 0), 0);
 
 /**
@@ -157,6 +192,11 @@ export const costTotal = (sheet: CostSheet) =>
  * through the fuel desk is not cash the desk hands a driver, so its totals,
  * breakdown columns and certificates exclude it — while the Transport
  * Manager's and Fleet Ops' own boards keep counting it.
+ *
+ * The pump draws a truck picked up (owner word, 17 Nov 2026) are diesel too, so
+ * they stay out of this figure as well: the fuel desk already paid for those
+ * litres, and letting them in would have Accounts paying for the same diesel
+ * twice while its own copy says diesel is not part of the money.
  */
 export const costTotalExcludingLubricant = (sheet: CostSheet) =>
   DIRECT_COST_CATEGORIES.reduce((total, c) => total + Number(sheet[c.key] ?? 0), 0) +
@@ -236,3 +276,30 @@ export function disbursalState(sheet: CostSheet): "Pending Disbursal" | "Disburs
 
 /** A dispatch the Accounts desk has paid — i.e. one a voucher exists for. */
 export const isDisbursed = (sheet: CostSheet) => disbursalState(sheet) !== PENDING_DISBURSAL;
+
+/**
+ * IS THIS DISPATCH PART OF THE ACCOUNTS DEBT?
+ *
+ * THE THREE FIGURES (18 Nov 2026). The ledger and the voucher register were
+ * counting two different populations, and the banner a third: the board tested
+ * "the Transport Manager has cleared it" (`statusIsReleased`) while the register
+ * tested "it has been paid". A dispatch whose trip went back to Fleet Ops
+ * ("Returned to Fleet Ops") fails the first test but had ALREADY been paid, so
+ * its certificate stayed in the register while its ₦82,500 vanished from the
+ * headline. And the sheets' own total counted every sheet ever written, paid or
+ * not, cleared or not.
+ *
+ * One rule now: a dispatch is owed once its sheet exists and the money is live —
+ * cleared by the Transport Manager OR already paid. Then
+ *
+ *   committed = paid + still to pay
+ *
+ * holds exactly, on every screen that shows these figures.
+ */
+export const accountsPayable = (trip: Trip) => {
+  const sheet = sheetOf(trip);
+  return (
+    (statusIsReleased(trip.status) || isDisbursed(sheet)) &&
+    costTotalExcludingLubricant(sheet) > 0
+  );
+};

@@ -23,6 +23,7 @@ import {
   CircleDollarSign,
   BarChart3,
   ScrollText,
+  History,
 } from "lucide-react";
 import { useEffect, useState } from "react";
 import { cn } from "@/lib/utils";
@@ -66,7 +67,9 @@ type AdminNavGroup = {
 const ADMIN_GROUPS: AdminNavGroup[] = [
   {
     items: [
-      { label: "Central Dashboard", to: "/workspace/app", icon: LayoutDashboard },
+      // The manager's overview IS the Live Operations board (owner word,
+      // 20 Nov 2026) — one screen, four desks, no map.
+      { label: "Live Operations", to: "/workspace/app", icon: LayoutDashboard },
       // Petroline's own haulage: a request raised here enters the same lifecycle
       // as a partner's, which is what books the cost against the trip.
       { label: "New Request", to: "/workspace/app/new-request", icon: FilePlus },
@@ -74,6 +77,22 @@ const ADMIN_GROUPS: AdminNavGroup[] = [
       // diesel attendant's waiting queue. Fortune moved it out of DEPARTMENTS to
       // slim the sidebar — it now nests under New Request as "Internal Request".
       { label: "Internal Request", to: "/workspace/app/fuel-request", icon: CirclePlus, sub: true },
+    ],
+  },
+  // INTERNAL FIRST, PARTNER BELOW IT (owner word, 28 Nov 2026: "Internal account,
+  // put it before partner. Let partner be down"). The company's own staff seats
+  // are the ones this desk is in all day; the partner block sits under them.
+  {
+    label: "INTERNAL Account",
+    items: [
+      { label: "New Account", to: "/workspace/app/add-account", icon: CirclePlus },
+      { label: "Account Management", to: "/workspace/app/manage-account", icon: Users },
+      {
+        label: "Password Request",
+        to: "/workspace/app/password-request",
+        icon: CircleHelp,
+        liveDot: "passwordRequests",
+      },
     ],
   },
   {
@@ -90,20 +109,12 @@ const ADMIN_GROUPS: AdminNavGroup[] = [
     ],
   },
   {
-    label: "INTERNAL Account",
-    items: [
-      { label: "New Account", to: "/workspace/app/add-account", icon: CirclePlus },
-      { label: "Account Management", to: "/workspace/app/manage-account", icon: Users },
-      {
-        label: "Password Request",
-        to: "/workspace/app/password-request",
-        icon: CircleHelp,
-        liveDot: "passwordRequests",
-      },
-    ],
-  },
-  {
     label: "DEPARTMENTS",
+    // THE RAIL FOLLOWS THE OWNER'S NUMBERED LIST (30 Nov 2026, handwritten note):
+    // 1 Fleet Operations · 2 Engineering · 3 Procurement · 4 Diesel & Gas ·
+    // 5 Accounts · 6 Fuel Pricing · 7 Gate Security · 8 HR & Personnel ·
+    // 9 Manage Fleet · 10 Tracking Operations · 11 Live Tracking ·
+    // 12 Store & Inventory · 13 Part Inventory. Do not re-sort this block.
     items: [
       {
         label: "Fleet Operation",
@@ -111,39 +122,15 @@ const ADMIN_GROUPS: AdminNavGroup[] = [
         icon: Truck,
         liveDot: "fleetDispatch",
       },
-      // The fleet itself: add a head or tail, correct it, block one off or retire
-      // it. Transport Manager's call alone — Fleet Ops works the trucks, it does
-      // not decide which trucks exist.
-      { label: "Manage Fleet", to: "/workspace/app/fleet-registry", icon: Truck },
-      // Tracking Operations board: the TM watches every truck on the road here.
-      {
-        label: "Tracking Operations",
-        to: "/workspace/app/active-dispatch",
-        icon: Navigation,
-        liveDot: "module:Tracking",
-      },
-      { label: "Live Tracking", to: "/workspace/app/live-tracking", icon: MapPinCheck },
-      // The gate house: every departure and return Security logged. The TM reads
-      // this log — a truck that has not left, or never came back, is his problem —
-      // but the stamps themselves stay with Security.
-      {
-        label: "Gate Security",
-        to: "/workspace/app/gate",
-        icon: ShieldCheck,
-        liveDot: "module:Gate Security",
-      },
-      { label: "HR & Personnel", to: "/workspace/app/hr", icon: Users, liveDot: "module:HR & Personnel" },
       // THE ONE ENGINEERING PLACE — the merged board: the authorization desk,
       // the maintenance queues, log and report are sections of one page, so the
       // sidebar names the department once (the live dot reads its queue).
       { label: "Engineering", to: "/workspace/app/engineering-requests", icon: Wrench, liveDot: "engineeringRequests" },
-      // The TM's own Part Inventory desk per the approved design: procurement
-      // authorisation queue + the shelf as card tiles. The store's own working
-      // page stays at /parts for the department logins only.
-      { label: "Part Inventory", to: "/workspace/app/part-inventory", icon: PackageSearch, liveDot: "partInventory" },
       // The buying desk: requests in, receipts out, the paper trail beside it.
-      { label: "Procurement", to: "/workspace/app/procurement", icon: PackageSearch, liveDot: "partInventory" },
-      { label: "Fuel Pricing", to: "/workspace/app/fuel-pricing", icon: Fuel },
+      // The badge is the RECEIPTS WAITING FOR HIM TO CONFIRM (module
+      // `Procurement`), not the shelf's stockout count — that is the buying
+      // desk's work, and it badged this rail for a job he does not do.
+      { label: "Procurement", to: "/workspace/app/procurement", icon: PackageSearch, liveDot: "module:Procurement" },
       // The department's own ledger: litres in the tank, litres dispensed, and
       // what the Transport Manager's rate turned them into. Shown as
       // "Diesel & Gas" — the department used to be labeled "Lubricant".
@@ -159,6 +146,37 @@ const ADMIN_GROUPS: AdminNavGroup[] = [
         icon: CircleDollarSign,
         liveDot: "module:Accounts",
       },
+      { label: "Fuel Pricing", to: "/workspace/app/fuel-pricing", icon: Fuel },
+      // The gate house: every departure and return Security logged. The TM reads
+      // this log — a truck that has not left, or never came back, is his problem —
+      // but the stamps themselves stay with Security.
+      {
+        label: "Gate Security",
+        to: "/workspace/app/gate",
+        icon: ShieldCheck,
+        liveDot: "module:Gate Security",
+      },
+      { label: "HR & Personnel", to: "/workspace/app/hr", icon: Users, liveDot: "module:HR & Personnel" },
+      // The fleet itself: add a head or tail, correct it, block one off or retire
+      // it. Transport Manager's call alone — Fleet Ops works the trucks, it does
+      // not decide which trucks exist.
+      { label: "Manage Fleet", to: "/workspace/app/fleet-registry", icon: Truck },
+      // Tracking Operations board: the TM watches every truck on the road here.
+      {
+        label: "Tracking Operations",
+        to: "/workspace/app/active-dispatch",
+        icon: Navigation,
+        liveDot: "module:Tracking",
+      },
+      { label: "Live Tracking", to: "/workspace/app/live-tracking", icon: MapPinCheck },
+      // STORE & INVENTORY — the TM's store at a glance: valuation, consumption,
+      // reorder watchlist, fast movers, truck spend and dead stock on one page.
+      // The working shelf and its queues stay on Part Inventory below it.
+      { label: "Store & Inventory", to: "/workspace/app/store/inventory", icon: Package, liveDot: "partInventory" },
+      // The TM's own Part Inventory desk per the approved design: procurement
+      // authorisation queue + the shelf as card tiles. The store's own working
+      // page stays at /parts for the department logins only.
+      { label: "Part Inventory", to: "/workspace/app/part-inventory", icon: PackageSearch, liveDot: "partInventory" },
     ],
   },
   {
@@ -166,6 +184,10 @@ const ADMIN_GROUPS: AdminNavGroup[] = [
     items: [
       // The TM's end-to-end read of every department at once: requests, cost,
       // litres and destinations in one window, computed from the live truth.
+      // Everything the store has issued, read two ways: the tickets as signed,
+      // and truck by truck — how many times each part went to which truck. The
+      // figures sit in his indirect cost, so he must be able to see them.
+      { label: "Store Issues", to: "/workspace/app/store/issue-history", icon: History },
       { label: "Analytics & Reports", to: "/workspace/app/analytics", icon: BarChart3 },
       // The custody record: every write the platform made, every actor, every
       // sign-in — read-only by design, filtered and categorized server-side.
@@ -174,7 +196,12 @@ const ADMIN_GROUPS: AdminNavGroup[] = [
   },
   {
     items: [
-      { label: "Notification", to: "/workspace/app/notifications", icon: Bell, liveDot: "unread" },
+      // NO BADGE ON THE TM'S NOTIFICATION ITEM (owner word, 24 Nov 2026: "just
+      // remove the notification for TM, it is adding no value"). The count kept
+      // advertising alerts he does not act on, and the rail's department items
+      // already carry the queues that are his. The bell in the header still
+      // opens the centre; this rail item is a link and nothing more.
+      { label: "Notification", to: "/workspace/app/notifications", icon: Bell },
       // One operations thread per dispatch — the TM reads the same conversation
       // the partner and every department in the loop are writing in.
       {
@@ -459,7 +486,7 @@ export function TransportAdminMobileNav() {
         : label === "Department"
           ? badges.fleetDispatchPending
           : label === "Notification"
-            ? badges.unreadNotifications
+            ? 0
             : label === "Messages"
               ? badges.unreadMessages
               : 0;

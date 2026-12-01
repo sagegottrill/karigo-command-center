@@ -1,4 +1,4 @@
-import { inPeriod, type PeriodRange } from "./period";
+import { inPeriod, sameLagosDay, type PeriodRange } from "./period";
 import { displayRequestId } from "./request-id";
 import { partnerOf } from "./tracking-ops";
 import { displayCapPlateFromTrip } from "./display-ids";
@@ -39,6 +39,16 @@ import type {
  * reading on any fuel record), so efficiency is reported as unmeasurable rather
  * than estimated from a route length nobody recorded.
  */
+
+/** A desk draw already poured — the only fields the daily figure needs. */
+export type FuelPour = {
+  dispensedAt?: string | Date | null;
+  createdAt?: string | Date | null;
+  fuelType?: string | null;
+  quantity?: number | string | null;
+  amount?: number | string | null;
+  tripId?: string | null;
+};
 
 export type FuelTankLine = {
   fuelType: LubricantFuel | string;
@@ -179,11 +189,24 @@ export function buildFuelOversight(input: {
   requests: LubricantRequestRow[];
   prices: Record<string, number>;
   fuelRecords?: FuelRequisition[];
+  /**
+   * The fuel desk's own draws (FuelRequest rows already Dispensed) — the second
+   * door to the tank. The module's Dispensed Today tile counts both doors, so
+   * this board must too or the two screens disagree by whatever the desk poured.
+   */
+  pours?: FuelPour[];
   range: PeriodRange;
   now: Date;
 }): FuelOversight {
   const { stocks, restocks, disbursals, requests, prices, range, now } = input;
   const fuelRecords = input.fuelRecords ?? [];
+  const pours = (input.pours ?? []).map((pour) => ({
+    at: pour.dispensedAt ?? pour.createdAt ?? null,
+    fuelType: String(pour.fuelType ?? "Diesel"),
+    quantity: Number(pour.quantity ?? 0),
+    amount: Number(pour.amount ?? 0),
+    tripId: pour.tripId ? String(pour.tripId) : null,
+  }));
 
   /* ------------------------------------------------------------- the tank -- */
 
@@ -228,14 +251,22 @@ export function buildFuelOversight(input: {
 
   /* ------------------------------------------------ today's disbursements -- */
 
-  const startOfDay = new Date(now);
-  startOfDay.setHours(0, 0, 0, 0);
-  const todayRows = disbursals.filter((row) => {
-    const at = new Date(String(row.createdAt));
-    return !Number.isNaN(at.getTime()) && at >= startOfDay;
-  });
-  const todayLitres = todayRows.reduce((total, row) => total + Number(row.quantity ?? 0), 0);
-  const todayValue = todayRows.reduce((total, row) => total + Number(row.amount ?? 0), 0);
+  // DIESEL, on the yard's day: the tile is printed in litres, so gas (weighed
+  // in KG) cannot ride in the same total, and "today" is the Lagos calendar the
+  // pump and the module use — never the viewer's midnight.
+  const todayRows = [
+    ...disbursals
+      .filter((row) => String(row.fuelType ?? "Diesel") === "Diesel")
+      .map((row) => ({
+        at: row.createdAt as string | Date,
+        quantity: Number(row.quantity ?? 0),
+        amount: Number(row.amount ?? 0),
+        tripId: row.tripId ? String(row.tripId) : null,
+      })),
+    ...pours.filter((pour) => pour.fuelType === "Diesel"),
+  ].filter((row) => sameLagosDay(row.at, now));
+  const todayLitres = todayRows.reduce((total, row) => total + row.quantity, 0);
+  const todayValue = todayRows.reduce((total, row) => total + row.amount, 0);
 
   /* ------------------------------------------------- the approval queues --- */
 
@@ -414,8 +445,13 @@ export function buildFuelOversight(input: {
     spend: {
       todayLitres: round1(todayLitres),
       todayValue,
-      todayTrucks: new Set(todayRows.map((row) => row.tripId)).size,
-      totalLitres: round1(ledger.reduce((total, row) => total + row.litres, 0)),
+      todayTrucks: new Set(todayRows.map((row) => row.tripId).filter(Boolean)).size,
+      // Litres means litres: the ledger carries gas in KG beside diesel, and
+      // summing the two produced a number in neither unit. Both doors for diesel.
+      totalLitres: round1(
+        ledger.filter((row) => row.fuelType === "Diesel").reduce((total, row) => total + row.litres, 0) +
+          pours.filter((pour) => pour.fuelType === "Diesel").reduce((total, p) => total + p.quantity, 0),
+      ),
       totalValue: ledger.reduce((total, row) => total + row.value, 0),
     },
     approvals: {

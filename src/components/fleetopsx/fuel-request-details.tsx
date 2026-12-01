@@ -60,7 +60,7 @@ export function FuelRequestDetails({
   return (
     <div
       className="fixed inset-0 z-[70] flex items-center justify-center bg-[#141A1F]/60 p-4"
-      onClick={onClose}
+      // Outside clicks no longer dismiss this form: typed work is lost.
     >
       <div
         role="dialog"
@@ -108,7 +108,7 @@ export function FuelRequestDetails({
             <Field label="Fuel is for" value={row.requestedFor || "Petroline — our own draw"} />
             <Field label="Raised at" value={stamp(row.createdAt)} />
             <Field label="Purpose" value={row.purpose} />
-            <Field label="Plate number" value={row.plateNumber} />
+            <Field label="Truck" value={row.truckLabel || row.plateNumber} />
             <Field label="Buyer phone" value={row.buyerPhone} />
             <Field label="Note" value={row.note} />
           </div>

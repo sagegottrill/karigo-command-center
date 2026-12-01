@@ -137,7 +137,17 @@ function LubricantInventoryPage() {
     });
   }, [restocks, query, fuelFilter, range]);
 
-  /** The ledger's footer: deliveries, litres in and what they cost. */
+  /**
+   * THE DELIVERY'S MONEY IS THE TRANSPORT MANAGER'S (18 Nov 2026).
+   *
+   * The API no longer sends a restock's unit cost to this desk, so leaving the
+   * tile in would print "Delivery cost ₦0" — which reads as "the fuel was
+   * free", not "you are not shown the money". The footer simply carries what
+   * this seat may see.
+   */
+  const seesRestockCost = authService
+    .getRoles()
+    .some((r: string) => ["Transport Manager", "Platform Admin"].includes(r));
   const restockSummary = (
     <SummaryBar
       items={[
@@ -150,12 +160,16 @@ function LubricantInventoryPage() {
           label: "Gas in",
           value: `${formatQuantity(filtered.filter((r) => r.fuelType === "Gas").reduce((s, r) => s + r.quantity, 0))} KG`,
         },
-        {
-          label: "Delivery cost",
-          value: formatMoney(
-            filtered.reduce((s, r) => s + r.quantity * Number(r.unitCost ?? 0), 0),
-          ),
-        },
+        ...(seesRestockCost
+          ? [
+              {
+                label: "Delivery cost",
+                value: formatMoney(
+                  filtered.reduce((s, r) => s + r.quantity * Number(r.unitCost ?? 0), 0),
+                ),
+              },
+            ]
+          : []),
       ]}
     />
   );

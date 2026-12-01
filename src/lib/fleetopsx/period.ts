@@ -52,6 +52,49 @@ export function parseDateInput(value?: string | null): Date | null {
   return Number.isNaN(date.getTime()) ? null : date;
 }
 
+/**
+ * THE YARD'S CALENDAR — one clock for the diesel module, the dashboard and the
+ * wall.
+ *
+ * These three used to answer "today" three ways: the server took ITS OWN
+ * midnight (a UTC box starts the day at 01:00 in Lagos), and the browser took
+ * the VIEWER'S midnight — so the same pour could be today on one screen and
+ * yesterday on the next. The figure is the yard's, so the day is the yard's:
+ * Africa/Lagos, compared as calendar keys rather than as instants.
+ */
+export const LAGOS_TZ = "Africa/Lagos";
+
+/** `2026-11-18` for the instant, in the yard's calendar; '' when unreadable. */
+export function lagosDayKey(value: string | Date | null | undefined): string {
+  if (value === null || value === undefined) return "";
+  const date = value instanceof Date ? value : new Date(String(value));
+  if (Number.isNaN(date.getTime())) return "";
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: LAGOS_TZ,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(date);
+}
+
+/** Is this stamp on the same Lagos calendar day as `now`? */
+export function sameLagosDay(
+  value: string | Date | null | undefined,
+  now: Date | string,
+): boolean {
+  const key = lagosDayKey(value);
+  return key !== "" && key === lagosDayKey(now);
+}
+
+/** Is this stamp in the same Lagos calendar month as `now`? */
+export function sameLagosMonth(
+  value: string | Date | null | undefined,
+  now: Date | string,
+): boolean {
+  const key = lagosDayKey(value);
+  return key !== "" && key.slice(0, 7) === lagosDayKey(now).slice(0, 7);
+}
+
 const monthName = (d: Date) => d.toLocaleDateString("en-GB", { month: "long", year: "numeric" });
 const shortDay = (d: Date) => d.toLocaleDateString("en-GB", { day: "numeric", month: "short" });
 

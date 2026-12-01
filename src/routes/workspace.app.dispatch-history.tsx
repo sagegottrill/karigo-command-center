@@ -392,9 +392,18 @@ function DispatchDetail({
             : "Not yet",
       ]);
       for (const dot of step.stage ? stageDots(step.stage, sites, checkpoints) : []) {
+        // Who logged it, exactly as the timeline shows it — an older checkpoint
+        // written before authors were stamped stays blank rather than guessed.
         rows.push([
           `    ${dot.label}`,
-          dot.logged && dot.at ? formatMovementStamp(dot.at) : "outstanding",
+          dot.logged
+            ? [
+                dot.at ? formatMovementStamp(dot.at) : "logged (no stamp)",
+                dot.by ? `logged by ${dot.by}` : "",
+              ]
+                .filter(Boolean)
+                .join(" · ")
+            : "outstanding",
         ]);
       }
     }
@@ -629,9 +638,11 @@ function DispatchDetail({
                             >
                               {dot.label}
                             </p>
-                            {dot.at ? (
+                            {dot.at || dot.by ? (
                               <p className="mt-0.5 text-[10px] text-[#9CA3AF]">
-                                {formatMovementStamp(dot.at)}
+                                {dot.at ? formatMovementStamp(dot.at) : ""}
+                                {dot.at && dot.by ? " · " : ""}
+                                {dot.by ? `logged by ${dot.by}` : ""}
                               </p>
                             ) : null}
                           </li>

@@ -53,6 +53,22 @@ export type FuelPrice = {
   updatedAt: string;
 };
 
+/**
+ * One entry in the price-change history: the price the Transport Manager set,
+ * or the blend a delivery moved. `previousPrice` is what it was before, so the
+ * screen can show "₦1,750 → ₦1,900" without reconstructing the past.
+ */
+export type FuelPriceChange = {
+  id: string;
+  fuelType: "Diesel" | "Gas";
+  pricePerLitre: number;
+  previousPrice: number;
+  changedBy: string;
+  source: "price-list" | "delivery";
+  reference: string | null;
+  createdAt: string;
+};
+
 export const fuelPriceService = {
   list: (): Promise<FuelPrice[]> =>
     fetchApi<FuelPrice[]>("/fuel-prices").then((res) => asList(res as any) as FuelPrice[]),
@@ -61,6 +77,9 @@ export const fuelPriceService = {
       method: "PUT",
       body: JSON.stringify({ fuelType, pricePerLitre }),
     }),
+  /** Every price this fuel has worn, newest first. */
+  history: (): Promise<FuelPriceChange[]> =>
+    fetchApi<FuelPriceChange[]>("/fuel-prices/history").then((res) => asList(res as any) as FuelPriceChange[]),
 };
 
 /**
@@ -71,6 +90,16 @@ export const fuelPriceService = {
  * Manager's price per litre, so no screen here ever sends a cost.
  */
 export const lubricantService = {
+  /**
+   * THE TANK'S PHYSICAL RECONCILIATION (18 Nov 2026). The card's variance is
+   * derived from the ledger, so it can only reveal a gap in the arithmetic; a
+   * dip is what the stick actually says. Recorded by the Transport Manager, and
+   * the money on it is hidden from every seat that cannot see the blend.
+   */
+  dips: (fuelType?: string) =>
+    fetchApi(`/lubricant/dips${fuelType ? `?fuelType=${encodeURIComponent(fuelType)}` : ""}`),
+  recordDip: (input: { fuelType: string; dipQuantity: number; note?: string; measuredBy?: string }) =>
+    fetchApi("/lubricant/dips", { method: "POST", body: JSON.stringify(input) }),
   overview: () => fetchApi<import("./lubricant").LubricantOverview>("/lubricant/overview"),
   restocks: () =>
     fetchApi<import("./lubricant").LubricantRestock[]>("/lubricant/restocks").then(
@@ -99,18 +128,6 @@ export const lubricantService = {
     fetchApi<import("./lubricant").LubricantDisbursalRow[]>("/lubricant/disbursals").then(
       (res) => asList(res as any) as any,
     ),
-  /**
-   * The Transport Manager endorsing (or flagging) one logged dispense.
-   *
-   * The department's entry is a fact the moment it is pumped; this is the
-   * owner of the money accepting it — so a wrong figure is corrected by a
-   * decision on the record, never by quietly editing history.
-   */
-  reviewDisbursal: (id: string, status: "Pending" | "Approved" | "Declined", note?: string) =>
-    fetchApi<import("./lubricant").LubricantDisbursalRow>(`/lubricant/disbursals/${id}`, {
-      method: "PATCH",
-      body: JSON.stringify({ status, note }),
-    }),
   disburse: (input: {
     tripId: string;
     fuelType: "Diesel" | "Gas";
@@ -487,6 +504,27 @@ export const authService = {
       }
     }
     return res.user;
+  },
+  /**
+   * Re-sign the stored session from the account as it stands.
+   *
+   * A month-long token can outlive the account's shape (an empty `roles` list, a
+   * corrected role), and the server then scopes that reader to nothing — the
+   * bell reads empty while approvals wait. Called once on boot; harmless when the
+   * token is already right.
+   */
+  refreshSession: async () => {
+    const res = await fetchApi<{ token?: string; user?: any }>("/auth/refresh", { method: "POST" });
+    if (res?.token) {
+      setToken(res.token);
+      if (res.user) {
+        setStoredUser(res.user);
+        localStorage.setItem("fleetopsx_user_id", res.user.id);
+        localStorage.setItem("fleetopsx_roles", JSON.stringify(res.user.roles));
+        if (res.user.name) localStorage.setItem("fleetopsx_user_name", res.user.name);
+      }
+    }
+    return res;
   },
   setRoles: (roles: string[]) => {
     localStorage.setItem("fleetopsx_roles", JSON.stringify(roles));
@@ -1101,6 +1139,10 @@ export const engineeringService = {
         ...(input.startedAt ? { startedAt: input.startedAt } : {}),
         ...(input.inspectedBy ? { inspectedBy: input.inspectedBy } : {}),
         ...(input.severity ? { severity: input.severity } : {}),
+        // The repair record the maintenance log prints.
+        ...(Number(input.odometer) > 0 ? { odometer: Math.trunc(Number(input.odometer)) } : {}),
+        ...(input.diagnosis ? { diagnosis: input.diagnosis } : {}),
+        ...(input.actionTaken ? { actionTaken: input.actionTaken } : {}),
       }),
     }).then((res: any) => {
       const wo = mapWorkOrder(res);
@@ -1239,6 +1281,15 @@ const mapRestockRequest = (raw: any): RestockRequestRow => ({
 export const inventoryService = {
   list: () =>
     fetchApi<unknown[]>("/inventory").then((res) => asList(res as any).map(mapInventoryItem)),
+  /**
+   * WHAT THE VENDOR INVOICED AGAINST WHAT THE DESK QUOTED (18 Nov 2026).
+   *
+   * The Transport Manager approves a unit price; the delivery note carries
+   * another. This is the only view that says whether a supplier honoured its own
+   * quote, with the money the gap cost on the quantity actually delivered.
+   */
+  poVariance: () =>
+    fetchApi<{ count?: number; totalVariance?: number; rows?: any[] }>("/procurement/variance"),
   createItem: (input: any) =>
     fetchApi<unknown>("/inventory", {
       method: "POST",
@@ -1256,6 +1307,13 @@ export const inventoryService = {
     fetchApi<unknown>(`/inventory/${id}`, { method: "PATCH", body: JSON.stringify(updates) }).then(
       (res) => mapInventoryItem(res as any),
     ),
+  /**
+   * REMOVE A LINE ENTERED BY MISTAKE.
+   *
+   * The server books whatever is still on the shelf as a Store Write-off before
+   * the row goes, so deleting a duplicate never quietly drops stock value.
+   */
+  deleteItem: (id: string) => fetchApi<void>(`/inventory/${id}`, { method: "DELETE" }),
   /**
    * Stock in from a vendor, at a price.
    *
@@ -1423,11 +1481,21 @@ export const inventoryService = {
    * The mechanic signs; the store releases. The signature is a data URL drawn
    * on the sign-off pad; the deduction and the truck's cost are server-side.
    */
-  completeHandoff: (id: string, signature: string, qty?: number) =>
+  completeHandoff: (id: string, signature: string, qty?: number, collectedBy?: string) =>
     fetchApi<{ releasedValue: number }>(`/inventory-handoffs/${id}/complete`, {
       method: "POST",
-      body: JSON.stringify({ signature, qty }),
+      body: JSON.stringify({ signature, qty, collectedBy }),
     }),
+  /**
+   * The part comes back unused: the store takes it in, stock grows at the cost
+   * it left at, and the truck is credited the same value. Partial is allowed —
+   * ask for 2, use 1, return 1.
+   */
+  returnPart: (id: string, input: { qty?: number; reason?: string }) =>
+    fetchApi<{ returnedValue: number; requisition: unknown }>(
+      `/inventory-requisitions/${id}/return`,
+      { method: "POST", body: JSON.stringify(input) },
+    ),
   /** A physical count that disagrees with the book, filed as a variance. */
   reconcile: (id: string, observed: number, reason?: string) =>
     fetchApi<unknown>(`/inventory/${id}/reconcile`, {
@@ -1444,6 +1512,23 @@ export const inventoryService = {
    * the description the maintainer wrote. The ticket keeps its place in the
    * queue and its audit columns; only the ask changes.
    */
+  /**
+   * PUT A PART BACK ON A TICKET — the manager correcting the ask in place.
+   *
+   * The line joins the same group at the stage the ticket already sits at, so
+   * adding a forgotten part never restarts approvals it has already passed.
+   */
+  addRequisitionLine: (
+    group: string,
+    line: { part: string; quantity: number; itemId?: string; unitCost?: number },
+  ) =>
+    fetchApi<unknown>(
+      `/inventory-requisitions/group/${encodeURIComponent(group)}/lines`,
+      { method: "POST", body: JSON.stringify(line) },
+    ).then((r) => mapInventoryRequisition(r as any)),
+  /** TAKE A PART OFF — one line, while the store has not worked it yet. */
+  removeRequisitionLine: (id: string) =>
+    fetchApi<{ ok: boolean }>(`/inventory-requisitions/${id}`, { method: "DELETE" }),
   updateRequisition: (
     id: string,
     data: { part?: string; quantity?: number; description?: string },
@@ -1459,6 +1544,30 @@ export const inventoryService = {
   receiveRequisition: (id: string) =>
     fetchApi<unknown>(`/inventory-requisitions/${id}/receive`, { method: "POST" }),
   /**
+   * The shelf is empty: ask the buying desk to stock the part. Raises one
+   * procurement request per line and parks the ticket at Awaiting Procurement.
+   */
+  requestProcurementForGroup: (group: string) =>
+    fetchApi<{ ok: boolean; group: string; created: number; reused: number; skipped: number }>(
+      `/inventory-requisitions/group/${encodeURIComponent(group)}/procurement`,
+      { method: "POST" },
+    ),
+  /**
+   * Withdraw a request that was raised in error. The chain stops, the ticket
+   * leaves the Transport Manager's queue, the truck is handed back when nothing
+   * else holds it, and the TM is told why.
+   */
+  withdrawRequisitionGroup: (group: string) =>
+    fetchApi<{
+      ok: boolean;
+      cancelled: number;
+      released: boolean;
+      truckReg: string;
+      releaseBlocked: string;
+    }>(`/inventory-requisitions/group/${encodeURIComponent(group)}/withdraw`, {
+      method: "POST",
+    }),
+  /**
    * A grouped engineering request: one header (target + description) with many
    * store lines. Lines land on the Head of Engineering's desk, never the store's.
    */
@@ -1467,6 +1576,8 @@ export const inventoryService = {
     truckReg: string;
     description: string;
     requestedBy: string;
+    /** Who in the workshop the parts are for — the request's "Received by". */
+    recipient?: string;
     workOrder?: string;
     lines: Array<{
       part: string;
@@ -1528,6 +1639,17 @@ export const procurementService = {
   update: (id: string, data: { status?: string; vendor?: string; unitPrice?: number }) =>
     fetchApi(`/procurement/${id}`, { method: "PATCH", body: JSON.stringify(data) }),
   /**
+   * The Transport Manager's verdict on a SUBMITTED PO — approve, or query it
+   * back to Procurement with the reason. POST /procurement/:id/decision is the
+   * only door that moves a PO out of `Awaiting TM Approval`; a plain PATCH is
+   * refused server-side once a PO is in approval.
+   */
+  decide: (id: string, approve: boolean, note?: string) =>
+    fetchApi(`/procurement/${id}/decision`, {
+      method: "POST",
+      body: JSON.stringify({ approve, note: note ?? "" }),
+    }),
+  /**
    * The Transport Manager's buy, raised from the low-tank drill: litres, the
    * vendor, the agreed price and his authorisation. Posts a PO into the
    * procurement ledger — the tank is only written when the delivery is
@@ -1568,6 +1690,26 @@ export const complianceService = {
 
 export const depreciationService = {
   getAssetDepreciation: () => fetchApi("/depreciation/assets").catch(() => []),
+};
+
+/**
+ * THE COMPANY'S HOLDINGS (18 Nov 2026) — the tank at its blend plus the shelf
+ * at its average. Its own read so the wall never has to borrow the tank's blend
+ * from a payload that deliberately hides it from everyone but the TM.
+ */
+export const wallAssets = () => fetchApi("/wall/assets");
+
+/**
+ * PARTNER FUEL STATEMENT (18 Nov 2026) — every draw in the period at the price
+ * it was actually charged, then what is still owed, aged.
+ */
+export const fuelStatementService = {
+  get: (company: string, from?: string, to?: string) => {
+    const q = [`company=${encodeURIComponent(company)}`];
+    if (from) q.push(`from=${encodeURIComponent(from)}`);
+    if (to) q.push(`to=${encodeURIComponent(to)}`);
+    return fetchApi(`/fuel-requests/statement?${q.join("&")}`);
+  },
 };
 
 export const accountService = {
@@ -1622,9 +1764,21 @@ export const notificationService = {
   },
   /** Counts by department: what the badge and the control panel both read. */
   summary: () => fetchApi<NotificationSummaryRecord>("/notifications/summary"),
-  getUnreadCount: async () => {
-    const res = await fetchApi("/notifications/unread").catch(() => ({ count: 0 }));
-    return res.count || 0;
+  /**
+   * The bell's number, or null when the answer could not be read.
+   *
+   * It used to fall back to 0, so a refused or failed poll painted the bell as
+   * "nothing waiting" — which is exactly how a Transport Manager with approvals
+   * in his queue saw a dead bell (17 Nov 2026). A failure now keeps the last
+   * known count instead of claiming there is no work.
+   */
+  getUnreadCount: async (): Promise<number | null> => {
+    try {
+      const res = await fetchApi<{ count?: number }>("/notifications/unread");
+      return typeof res?.count === "number" ? res.count : null;
+    } catch {
+      return null;
+    }
   },
   /** Marks everything read FOR THE CALLER, optionally one department at a time. */
   markAllRead: (module?: string) =>

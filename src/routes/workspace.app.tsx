@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { Link, Outlet, createFileRoute, redirect, useNavigate } from "@tanstack/react-router";
+import { Link, Outlet, createFileRoute, redirect, useNavigate, useRouterState } from "@tanstack/react-router";
+import { ShieldAlert } from "lucide-react";
 import {
   FleetOperationsMobileNav,
   FleetOperationsSidebar,
@@ -51,6 +52,10 @@ import { getToken, clearSession, allowMockFallback } from "@/lib/fleetopsx/apiCl
 import { getActiveRole } from "@/lib/fleetopsx/active-role";
 import { getActiveRoleHome } from "@/lib/fleetopsx/role-home";
 import { installSessionGuards } from "@/lib/fleetopsx/session";
+// WHO MAY OPEN WHICH BOARD — the one access check, enforced here because this
+// is the only layer the build is guaranteed to keep. The per-page `beforeLoad`
+// guards are dropped from the client bundle; this is not.
+import { accessLabelFor, canOpenWorkspacePath } from "@/lib/fleetopsx/portal-access";
 import { cn } from "@/lib/utils";
 
 const SIDEBAR_COLLAPSED_KEY = "fleetopsx.sidebar.collapsed";
@@ -244,8 +249,57 @@ function computeChrome() {
   };
 }
 
+/**
+ * The refusal a session sees when it types another department's address.
+ *
+ * "Unauthorized" alone reads like a broken account. This says which portal the
+ * page belongs to, so the person knows whose desk it is, and how to get back to
+ * their own work.
+ */
+function PortalWrongDepartment({ pathname }: { pathname: string }) {
+  const roles = authService.getRoles();
+  const label = accessLabelFor(pathname);
+  return (
+    <div className="flex min-h-[60vh] w-full items-center justify-center px-4">
+      <div className="max-w-md text-center">
+        <ShieldAlert className="mx-auto mb-4 h-10 w-10 text-[#ED351D]" />
+        <h1 className="text-[20px] font-semibold leading-7 text-[#1B2432]">
+          This board is not yours to work
+        </h1>
+        <p className="mt-2 text-[13px] leading-5 text-[#5C6470]">
+          {label ? `This page belongs to ${label}. ` : "This page belongs to another department. "}
+          Your account does not hold a role for it, so nothing here was opened. If you need this
+          page for your work, ask your administrator for the department.
+        </p>
+        <Link
+          to={getActiveRoleHome(roles, getActiveRole(roles))}
+          className="mt-5 inline-flex h-9 items-center rounded bg-[#1B2432] px-3 text-[13px] font-medium tracking-[0.4px] text-white hover:bg-[#2a3547]"
+        >
+          Back to my portal
+        </Link>
+      </div>
+    </div>
+  );
+}
+
 function AppShell() {
   const navigate = useNavigate();
+  // The address being rendered — the guard below reacts to client-side
+  // navigation, not just to a full page load.
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
+  // Roles resolve on the client only (they live in the session storage), so the
+  // check starts once mounted rather than refusing everyone during SSR.
+  const [accessReady, setAccessReady] = useState(false);
+  useEffect(() => setAccessReady(true), []);
+  // A 30-day token can outlive the account's shape (an empty roles list, a seat
+  // whose role was corrected) — and the server then scopes that reader to
+  // nothing, so the bell reads empty while approvals wait. Re-sign it once on
+  // boot; harmless when the stored token is already right.
+  useEffect(() => {
+    // No stored session answers 401 here — nothing to heal, nothing to say.
+    void authService.refreshSession().catch(() => {});
+  }, []);
+  const accessAllowed = !accessReady || canOpenWorkspacePath(pathname, authService.getRoles());
   const [collapsed, setCollapsed] = useState(false);
   // Set once the stored collapse choice has been applied — persistence waits for it
   const [collapseReady, setCollapseReady] = useState(false);
@@ -343,9 +397,16 @@ function AppShell() {
           forceFieldOps={chrome.lane === "fieldops"}
           forceDepartment={chrome.lane === "department" ? (chrome.department ?? "generic") : null}
         />
-        <main className={cn("scroll-edge min-w-0 flex-1 overflow-auto", "pb-24 md:pb-0")}>
+        {/*
+         * NO SCROLL CONTAINER HERE. `overflow-auto` on a <main> that grows with
+         * its content never scrolls itself, but it does become the sticky
+         * container for everything inside — which is why the Live Operations
+         * band could not freeze under the header. The page scrolls on the body
+         * (the shell is min-h-screen), so the band can pin itself.
+         */}
+        <main className={cn("min-w-0 flex-1", "pb-24 md:pb-0")}>
           <div className="mx-auto w-full max-w-[1920px]">
-            <Outlet />
+            {accessAllowed ? <Outlet /> : <PortalWrongDepartment pathname={pathname} />}
           </div>
         </main>
         {chrome.lane === "department" ? (

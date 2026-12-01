@@ -1,10 +1,13 @@
 /**
  * Messages — the trip-context communication panel.
  *
- * ONE THREAD PER DISPATCH (the server creates it), so every conversation is
- * anchored to a real dispatch rather than being a generic inbox:
+ * ONE THREAD PER PERSON (P2P, 17 Nov 2026). A dispatch used to be a single room
+ * every staff account typed into, so the Tracking desk and the Procurement desk
+ * shared a page. A thread now belongs to the two accounts in it — the person who
+ * opened it and the partner's own portal account — and it is created the first
+ * time that person opens the dispatch:
  *
- *   left   — the dispatches you are party to, newest activity first, unread first
+ *   left   — the conversations this account is in, newest activity first
  *   centre — the thread itself, with author + exact stamp under every message
  *   right  — the context panel: trip, partner, truck, body, driver, status, route
  *
@@ -12,7 +15,7 @@
  * scoped to their company server-side).
  */
 import { createFileRoute, Link, redirect } from "@tanstack/react-router";
-import { ArrowLeft, ExternalLink, MessageSquare, Plus, RefreshCw, Search, X } from "lucide-react";
+import { ArrowLeft, ExternalLink, Megaphone, MessageSquare, Plus, RefreshCw, Search, X } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { FigmaEmptyState, FigmaLoadingState } from "@/components/fleetopsx/figma-empty-state";
@@ -118,6 +121,11 @@ function MessagesPage() {
   const [newChatTargets, setNewChatTargets] = useState<ChatTarget | null>(null);
   const [newChatPicked, setNewChatPicked] = useState<ChatDirectoryEntry[]>([]);
   const [newChatName, setNewChatName] = useState("");
+  // Executive broadcast (Module 8): a one-way announcement, not a thread.
+  const [broadcastOpen, setBroadcastOpen] = useState(false);
+  const [broadcastTitle, setBroadcastTitle] = useState("");
+  const [broadcastBody, setBroadcastBody] = useState("");
+  const [broadcasting, setBroadcasting] = useState(false);
   const [creating, setCreating] = useState(false);
   // Thread details (DMs and groups): roster view + member add/remove.
   const [infoThread, setInfoThread] = useState<ChatThread | null>(null);
@@ -421,6 +429,15 @@ function MessagesPage() {
     setNewChatTargets(null);
   };
 
+  /**
+   * EXECUTIVE BROADCAST (Module 8, third bullet). A one-way announcement to every
+   * active account — no replies, no thread. Only the Transport Manager and the
+   * Platform Admin may send one, which is also the API's own rule.
+   */
+  const canBroadcast = authService
+    .getRoles()
+    .some((r) => r === "Transport Manager" || r === "Platform Admin");
+
   const contextRows = selected ? chatContextRows(selected, drivers) : [];
 
   return (
@@ -429,7 +446,7 @@ function MessagesPage() {
         <div className="flex flex-col gap-[5px]">
           <h2 className="text-[24px] font-medium leading-8 text-[#1B2432]">Messages</h2>
           <p className="text-[11.4px] font-normal uppercase leading-4 tracking-[0.4px] text-[rgba(92,100,112,0.6)]">
-            one operations thread for every dispatch
+            one private thread per person — you only see yours
           </p>
         </div>
         <div className="flex items-center gap-2.5">
@@ -446,6 +463,17 @@ function MessagesPage() {
             <Plus className="size-4" strokeWidth={1.75} />
             New Chat
           </button>
+          {canBroadcast ? (
+            <button
+              type="button"
+              onClick={() => setBroadcastOpen(true)}
+              title="Announce something to every active account"
+              className="flex h-8 items-center gap-2 rounded border border-[#E2E5E9] bg-white px-3 text-[14px] font-medium tracking-[0.4px] text-[#1B2432] shadow-[0px_1px_2px_rgba(12,12,13,0.05)]"
+            >
+              <Megaphone className="size-4" strokeWidth={1.75} />
+              Broadcast
+            </button>
+          ) : null}
           <button
             type="button"
             onClick={() => void load()}
@@ -462,8 +490,8 @@ function MessagesPage() {
       ) : withTrips.length === 0 ? (
         <div className="rounded-[10px] bg-white shadow-[0px_4px_4px_rgba(12,12,13,0.05)]">
           <FigmaEmptyState
-            title="No dispatch threads yet"
-            body="A conversation is created automatically for every dispatch the Transport Manager approves."
+            title="No conversations yet"
+            body="Each chat belongs to the two accounts in it. Open a dispatch, a colleague or a partner from “Start a conversation” and yours is created."
           />
         </div>
       ) : (
@@ -729,6 +757,72 @@ function MessagesPage() {
 
       {/* NEW CHAT — pick a colleague (or a few) from the staff directory. One
           person opens a direct message; several open a named group. */}
+      {broadcastOpen ? (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 p-4">
+          <div className="w-full max-w-[520px] rounded-[10px] bg-white p-5 shadow-xl">
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-[17px] font-semibold text-[#1B2432]">Executive broadcast</h3>
+                <p className="mt-1 text-[12px] text-[#5C6470]">
+                  One-way announcement to every active account — partners included. Nobody replies to it.
+                </p>
+              </div>
+              <button
+                type="button"
+                aria-label="Close"
+                onClick={() => setBroadcastOpen(false)}
+                className="rounded p-1 text-[#5C6470] hover:bg-[#F1F2F4]"
+              >
+                <X className="size-4" />
+              </button>
+            </div>
+            <input
+              value={broadcastTitle}
+              onChange={(e) => setBroadcastTitle(e.target.value)}
+              placeholder="Subject — e.g. Weekend loading window"
+              className="mt-4 h-9 w-full rounded border border-[#E2E5E9] px-2.5 text-[13px] text-[#1B2432] outline-none focus:border-[#1B2432]"
+            />
+            <textarea
+              value={broadcastBody}
+              onChange={(e) => setBroadcastBody(e.target.value)}
+              placeholder="The announcement itself…"
+              rows={5}
+              className="mt-2 w-full rounded border border-[#E2E5E9] p-2.5 text-[13px] text-[#1B2432] outline-none focus:border-[#1B2432]"
+            />
+            <div className="mt-4 flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setBroadcastOpen(false)}
+                className="h-8 rounded border border-[#E2E5E9] px-3 text-[13px] font-medium text-[#1B2432]"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                disabled={broadcasting || !broadcastTitle.trim() || !broadcastBody.trim()}
+                onClick={async () => {
+                  setBroadcasting(true);
+                  try {
+                    await chatService.broadcast(broadcastTitle.trim(), broadcastBody.trim());
+                    toast.success("Announcement sent to every active account");
+                    setBroadcastTitle("");
+                    setBroadcastBody("");
+                    setBroadcastOpen(false);
+                  } catch (err) {
+                    toast.error(err instanceof Error ? err.message : "Could not send the announcement");
+                  } finally {
+                    setBroadcasting(false);
+                  }
+                }}
+                className="h-8 rounded bg-[#ED351D] px-3 text-[13px] font-medium text-white disabled:opacity-50"
+              >
+                {broadcasting ? "Sending…" : "Send to everyone"}
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
       {newChatOpen ? (
         <div
           className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto bg-[#141A1F]/60 p-4"

@@ -26,12 +26,21 @@ export type StoreLineCategory = "Spare Parts" | "Tyres" | "Lubricant" | "Battery
 /**
  * Classify a store-ledger line (a purchase or an issue) by what it bought,
  * from the item's own operating name — the same words the store floor uses.
- * Tyres are checked first so a tyre size that mentions rims ("1100R20 rim")
- * still reads as a Tyres line.
+ *
+ * ANYTHING TYRE IS TYRES (owner word, 20 Nov 2026). The floor does not spell
+ * the word one way: the shelf holds "Tyre 315/80R22.5" beside "Wheel Barrow
+ * Tire", and the yard itself says "taya". The board reported ₦0 for tyres
+ * because the row it was given said one of the other words. Every spelling is
+ * caught here, and it is tested FIRST so a tyre that carries its rim in the
+ * name ("Tyre Rim 19.5") still lands in Tyres rather than Rim — a rim bought
+ * as part of a wheel assembly is still tyre money.
  */
+const TYRE = /tyre|tire|taya|taia/i;
+const RIM = /\brims?\b|\brim\b|\brim[-\s]/i;
+
 export function classifyStoreLine(text: string): StoreLineCategory {
-  if (/tyre|tire/i.test(text)) return "Tyres";
-  if (/\brim/i.test(text)) return "Rim";
+  if (TYRE.test(text)) return "Tyres";
+  if (RIM.test(text)) return "Rim";
   if (/batter/i.test(text)) return "Battery";
   if (/lubr|oil|grease|hydraulic/i.test(text)) return "Lubricant";
   return "Spare Parts";

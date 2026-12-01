@@ -126,6 +126,36 @@ export function tripDelay(trip: Trip, now: Date = new Date()): TripDelay | null 
  * retyped. Local date components only; never UTC .toISOString(), which shifts
  * the day.
  */
+/**
+ * The delay status the PROMISE showed at a past moment.
+ *
+ * `tripDelay` answers "where does this dispatch stand now". The timeline asks a
+ * different question — "where did it stand when the truck reached Port
+ * Harcourt" — and that is what this answers: the same promise, the same bands,
+ * measured at the stage's own timestamp instead of at the clock. A stage logged
+ * inside the window reads On Schedule; one logged a day past the promised
+ * return reads Slight delay; two days or more reads Significant Delay.
+ *
+ * Null when the Transport Manager has not set a duration: with no promise there
+ * is nothing to be early or late against, and the caller must not invent one.
+ */
+export function delayStatusAt(trip: Trip, at: Date): TrackingDelayStatus | null {
+  const days = Number(trip.estimatedDays);
+  if (!Number.isFinite(days) || days <= 0) return null;
+  const departure = tripDepartureAt(trip);
+  const due = expectedReturnAt(trip);
+  if (!departure || !due) return null;
+  const moment = new Date(at);
+  if (Number.isNaN(moment.getTime())) return null;
+  // The cargo arrived — whatever the calendar said about the days it took.
+  if (trip.status === "Completed") return "On Schedule";
+  if (moment.getTime() <= due.getTime()) return "On Schedule";
+  const daysOver = Math.floor(
+    (startOfDay(moment).getTime() - startOfDay(due).getTime()) / DAY_MS,
+  );
+  return daysOver >= DELAY_BANDS.significantFromDaysOver ? "Significant Delay" : "Slight delay";
+}
+
 export function estimateAnchor(
   trip: Pick<Partial<Trip>, "startTime" | "dispatchedAt">,
   now: Date = new Date(),

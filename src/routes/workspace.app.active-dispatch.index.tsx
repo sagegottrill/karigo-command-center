@@ -184,6 +184,11 @@ export const Route = createFileRoute("/workspace/app/active-dispatch/")({
       "Fleet Operations",
       "Security",
       "Tracking",
+      // The LOADING rail's "Loading Board" opens this page, and the parent
+      // route already admits loading — only the index left it out, so the
+      // board's own guard bounced the desk back to Unauthorized.
+      "Loading",
+      "Loading Operations",
       "Platform Admin",
     ];
     if (!authService.getRoles().some((r: any) => allowed.includes(r))) {
@@ -536,7 +541,9 @@ function ActiveDispatchPage() {
     // Same columns as the visitor's table, so the file reconciles with the screen.
     const header = [
       ...visibleColumns.map((column) => BOARD_COLUMN_LABEL[column]),
-      ...(visibleColumns.includes("last") ? ["Last Location Time"] : []),
+      ...(visibleColumns.includes("last")
+        ? ["Last Location Time", "Last Location Logged By"]
+        : []),
     ];
     const lines = filtered.map((trip) => {
       const delay = getTrackingDelayStatus(trip);
@@ -560,7 +567,11 @@ function ActiveDispatchPage() {
             firstStopOf(trip.id)?.at ?? null,
           );
         }),
-        ...(visibleColumns.includes("last") ? [stop.when] : []),
+        // Only an authored checkpoint fills this; a row with no checkpoint, or one
+        // written before authors were stamped, stays blank exactly like the cell.
+        ...(visibleColumns.includes("last")
+          ? [stop.when, stop.by ? `by ${stop.by}` : ""]
+          : []),
       ]
         .map((v) => csvCell(v))
         .join(",");
@@ -955,16 +966,21 @@ function ActiveDispatchPage() {
  * ("09:12"), older ones keep a short day ("18 Sept 09:12") — so a stale entry is
  * visible as stale rather than looking like it just happened.
  */
-function lastStopLabel(checkpoint?: LocationCheckpoint | null): { place: string; when: string } {
+function lastStopLabel(checkpoint?: LocationCheckpoint | null): {
+  place: string;
+  when: string;
+  by: string;
+} {
   const place = (checkpoint?.location || "").trim();
-  if (!place) return { place: "—", when: "" };
+  const by = (checkpoint?.loggedBy || "").trim();
+  if (!place) return { place: "—", when: "", by };
   const at = checkpoint?.at ? new Date(checkpoint.at) : null;
-  if (!at || Number.isNaN(at.getTime())) return { place, when: "" };
+  if (!at || Number.isNaN(at.getTime())) return { place, when: "", by };
   const pad = (n: number) => String(n).padStart(2, "0");
   const clock = `${pad(at.getHours())}:${pad(at.getMinutes())}`;
   const sameDay = at.toDateString() === new Date().toDateString();
   const day = at.toLocaleDateString("en-GB", { day: "numeric", month: "short" });
-  return { place, when: sameDay ? clock : `${day} ${clock}` };
+  return { place, when: sameDay ? clock : `${day} ${clock}`, by };
 }
 
 /**
@@ -1009,9 +1025,9 @@ function cellText(
 
 /** The same value on one line, for the mobile card. */
 function lastStopRowLabel(checkpoint?: LocationCheckpoint | null): string {
-  const { place, when } = lastStopLabel(checkpoint);
+  const { place, when, by } = lastStopLabel(checkpoint);
   if (place === "—") return "No checkpoint logged yet";
-  return when ? `${place} · ${when}` : place;
+  return [place, when, by ? `by ${by}` : ""].filter(Boolean).join(" · ");
 }
 
 /** "2 of 3 sites" for a multi-loading request, or null when there is nothing to count. */
@@ -1077,19 +1093,36 @@ function LoadingProgressCell({
   );
 }
 
-/** "Last Location" cell — place over time, with the leg it was logged against on hover. */
+/**
+ * "Last Location" cell — place over time, and WHO logged it (owner word,
+ * 30 Nov 2026: "This last location, can you add logged by"). The author is the
+ * one Tracking/partner-loader checkpoint writer already stores (loggedBy), so
+ * the board names the person from the record rather than guessing a desk. An
+ * older checkpoint written before authors were stamped shows its time alone —
+ * no invented name.
+ */
 function LastStopCell({ checkpoint }: { checkpoint?: LocationCheckpoint | null }) {
-  const { place, when } = lastStopLabel(checkpoint);
+  const { place, when, by } = lastStopLabel(checkpoint);
   if (place === "—") {
     return <span className="text-[13px] text-[#5C6470]">—</span>;
   }
   return (
     <span
       className="flex flex-col leading-tight"
-      title={checkpoint ? `${checkpoint.leg}${when ? ` · ${when}` : ""}` : undefined}
+      title={
+        checkpoint
+          ? `${checkpoint.leg}${when ? ` · ${when}` : ""}${by ? ` · logged by ${by}` : " · author not recorded"}`
+          : undefined
+      }
     >
       <span className="font-medium">{place}</span>
-      {when ? <span className="text-[11.4px] text-[#5C6470]">{when}</span> : null}
+      {when || by ? (
+        <span className="text-[11.4px] text-[#5C6470]">
+          {when}
+          {when && by ? " · " : ""}
+          {by ? `by ${by}` : ""}
+        </span>
+      ) : null}
     </span>
   );
 }

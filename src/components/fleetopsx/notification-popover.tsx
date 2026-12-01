@@ -44,6 +44,11 @@ export function NotificationPopover({
   const [notifications, setNotifications] = useState<Notification[]>([]);
   const [loading, setLoading] = useState(false);
   const [unread, setUnread] = useState(0);
+  // 'decisions' on the oversight lane (TM): the number is his own queue, so
+  // the panel calls it what it is instead of "unread".
+  const [bellMode, setBellMode] = useState<"decisions" | "news">("news");
+  /** Everything unread, decisions or not — what the centre still holds. */
+  const [backlog, setBacklog] = useState(0);
   const [busy, setBusy] = useState(false);
 
   const load = useCallback(async () => {
@@ -65,6 +70,8 @@ export function NotificationPopover({
       }
       setNotifications(merged);
       setUnread(summary.unread);
+      setBellMode(summary.bellMode ?? "news");
+      setBacklog(Number(summary.backlog ?? 0));
     } catch {
       /* offline — the badge keeps its last value */
     }
@@ -96,7 +103,9 @@ export function NotificationPopover({
       void notificationService
         .getUnreadCount()
         .then((count) => {
-          if (!cancelled) setUnread(count);
+          // null = the poll failed: keep the last known number rather than
+          // painting the bell as "nothing waiting".
+          if (!cancelled && count !== null) setUnread(count);
         })
         .catch(() => {});
     };
@@ -168,8 +177,15 @@ export function NotificationPopover({
 
   const centerPath = notificationCenterPath();
 
+  // ON THE OVERSIGHT LANE THE BELL IS A QUEUE (17 Nov 2026): only the rows that
+  // need him. The truck-status notes stay in the centre — showing them here is
+  // what buried a real approval under a wall of chatter.
+  const shown = bellMode === "decisions"
+    ? notifications.filter((n) => n.open === true)
+    : notifications;
+
   // Needs-me first, then newest — and grouped under the department that sent it.
-  const ordered = [...notifications].sort((a, b) => {
+  const ordered = [...shown].sort((a, b) => {
     const mine = Number(Boolean(b.actionRequired)) - Number(Boolean(a.actionRequired));
     if (mine !== 0) return mine;
     return Date.parse(String(b.createdAt ?? 0)) - Date.parse(String(a.createdAt ?? 0));
@@ -185,7 +201,11 @@ export function NotificationPopover({
       <DropdownMenuTrigger asChild>
         <button
           type="button"
-          aria-label={unread > 0 ? `Notifications: ${unread} unread` : "Notifications"}
+          aria-label={
+            unread > 0
+              ? `Notifications: ${unread} ${bellMode === "decisions" ? "awaiting your decision" : "unread"}`
+              : "Notifications"
+          }
           className={cn("relative outline-none", triggerClassName)}
         >
           {children || <Bell className="size-4" strokeWidth={1.75} />}
@@ -205,7 +225,13 @@ export function NotificationPopover({
             Notifications
             {unread > 0 ? (
               <span className="ml-2 rounded bg-[#ED351D] px-1.5 py-0.5 text-[11px] font-semibold text-white">
-                {unread} unread
+                {unread} {bellMode === "decisions" ? "to decide" : "unread"}
+              </span>
+            ) : null}
+            {bellMode === "decisions" ? (
+              <span className="mt-0.5 block text-[10px] font-medium normal-case tracking-normal text-[#8E95A1]">
+                Your decisions only — routine operations stay in the centre
+                {backlog > 0 ? ` (${backlog.toLocaleString()} there)` : ""}
               </span>
             ) : null}
           </DropdownMenuLabel>
@@ -224,6 +250,38 @@ export function NotificationPopover({
           )}
         </div>
 
+        {/*
+         * THE QUEUE AT A GLANCE (owner word, 24 Nov 2026): "for Engineering
+         * there are three requests that need approval — that is the kind of
+         * notification he needs." One chip per department, the number of
+         * requests of HIS that are still waiting there, straight to that board.
+         */}
+        {bellMode === "decisions" && groups.size > 0 ? (
+          <div className="flex flex-wrap items-center gap-1.5 border-b border-[#E2E5E9] px-4 py-2">
+            <span className="mr-1 text-[10px] font-semibold uppercase tracking-[0.6px] text-[#8E95A1]">
+              Your queue
+            </span>
+            {[...groups.entries()].map(([name, waitingRows]) => {
+              const shape =
+                NOTIFICATION_MODULES[name as keyof typeof NOTIFICATION_MODULES];
+              return (
+                <Link
+                  key={name}
+                  to={shape?.board ?? centerPath}
+                  onClick={() => setOpen(false)}
+                  title={`${waitingRows.length} ${shape?.short ?? name} request(s) waiting for your decision`}
+                  className="flex items-center gap-1.5 rounded-full bg-[#F1F2F4] py-1 pl-2.5 pr-1 text-[11px] font-semibold text-[#344256] transition-colors hover:bg-[#E7EAEE]"
+                >
+                  {shape?.short ?? name}
+                  <span className="num grid h-4 min-w-4 place-items-center rounded-full bg-[#1B2432] px-1 text-[10px] font-bold text-white">
+                    {waitingRows.length}
+                  </span>
+                </Link>
+              );
+            })}
+          </div>
+        ) : null}
+
         <DropdownMenuGroup className="custom-scrollbar max-h-[400px] overflow-x-hidden overflow-y-auto p-0">
           {loading ? (
             <div className="flex flex-col gap-2 p-4">
@@ -237,9 +295,13 @@ export function NotificationPopover({
                 </div>
               ))}
             </div>
-          ) : notifications.length === 0 ? (
+          ) : shown.length === 0 ? (
             <div className="px-4 py-8 text-center">
-              <p className="text-[14px] text-[#5C6470]">No notifications yet.</p>
+              <p className="text-[14px] text-[#5C6470]">
+                {bellMode === "decisions"
+                  ? "No decision is waiting on you right now. Everything else is in the centre."
+                  : "No notifications yet."}
+              </p>
             </div>
           ) : (
             [...groups.entries()].map(([moduleName, rows]) => (
@@ -248,7 +310,9 @@ export function NotificationPopover({
                   {NOTIFICATION_MODULES[moduleName as keyof typeof NOTIFICATION_MODULES]?.short ??
                     moduleName}
                   <span className="font-medium normal-case tracking-normal text-[#8E95A1]">
-                    {rows.filter((r) => !r.read).length} unread
+                    {bellMode === "decisions"
+                      ? `${rows.length} waiting on you`
+                      : `${rows.filter((r) => !r.read).length} unread`}
                   </span>
                 </p>
                 {rows.map((n) => {
@@ -302,6 +366,13 @@ export function NotificationPopover({
                       <span className="line-clamp-2 text-[13px] leading-snug text-[#5C6470]">
                         {n.body}
                       </span>
+                      {/* An executive broadcast speaks for a person, not for the
+                          system: the sender is named wherever it is shown. */}
+                      {n.senderName ? (
+                        <span className="text-[11px] font-medium text-[#5C6470]">
+                          From {n.senderName}
+                        </span>
+                      ) : null}
                       <div className="mt-1 flex w-full items-center justify-between gap-2">
                         <span
                           className="flex items-center gap-1 text-[11px] font-medium text-[#8E95A1]"

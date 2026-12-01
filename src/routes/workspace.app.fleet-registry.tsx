@@ -1,6 +1,6 @@
 import { createFileRoute, useNavigate } from "@tanstack/react-router";
 import { PAGE_SIZE } from "@/lib/fleetopsx/pagination";
-import { matchesQuery } from "@/lib/fleetopsx/search-match";
+import { matchesFields } from "@/lib/fleetopsx/search-match";
 import { ChevronLeft, ChevronRight, Plus, Printer, Search } from "lucide-react";
 import { ExportMenu } from "@/components/fleetopsx/export-menu";
 import { useEffect, useMemo, useState } from "react";
@@ -528,7 +528,33 @@ function FleetRegistryPage() {
     }
   };
 
-  const listing = tab === "head" ? heads : tails;
+  /**
+   * THE REGISTER READS IN CODE ORDER (owner word, 24 Nov 2026: "we need to work
+   * on the sequencing"). The rows arrived in whatever order the API returned
+   * them — insertion order — so P092 could sit between P004 and P011 and the
+   * desk had to hunt for the number it was looking at. Each tab is now
+   * sequenced by the number written on the asset: P002, P004, … P092, and the
+   * tail register B001, B002, … Anything that is not a plain code (a special
+   * registration, a test asset) follows the numbered ones.
+   */
+  const listing = useMemo(() => {
+    const codeOf = (item: TruckHead | TruckTail) =>
+      tab === "head" ? headLabel(item as TruckHead) : String(item.number ?? "");
+    const seq = (value: string | null | undefined): [string, number, string] => {
+      const raw = String(value ?? "").trim();
+      const m = /^([A-Za-z]+)[\s\-_]*0*(\d+)/.exec(raw);
+      return m
+        ? [(m[1] ?? "").toUpperCase(), Number(m[2] ?? 0), raw.toUpperCase()]
+        : [raw.toUpperCase() || "~", Number.MAX_SAFE_INTEGER, raw.toUpperCase()];
+    };
+    return [...(tab === "head" ? heads : tails)].sort((a, b) => {
+      const [al, an, ar] = seq(codeOf(a));
+      const [bl, bn, br] = seq(codeOf(b));
+      if (al !== bl) return al.localeCompare(bl);
+      if (an !== bn) return an - bn;
+      return ar.localeCompare(br);
+    });
+  }, [tab, heads, tails]);
 
   /**
    * The salary-numbered pair for every head at the moment the page loads —
@@ -554,12 +580,35 @@ function FleetRegistryPage() {
   const filtered = useMemo(() => {
     return listing.filter((item) => {
       if (statusFilter !== "All" && item.status !== statusFilter) return false;
-      const hay =
+      /*
+       * A TYPED TRUCK NUMBER MEANS THAT TRUCK (owner word, 24 Nov 2026).
+       *
+       * One glued string let a code match inside a longer code or across the
+       * join between two fields, so "P092" could surface a row whose text only
+       * happened to contain it. Each field is compared on its own now, and a
+       * code must be a field or the beginning of one: "b 010" still finds tail
+       * B010, "p-017" still finds cap P017, and P092 finds nothing but P092.
+       */
+      const fields =
         tab === "head"
-          ? `${headLabel(item as TruckHead)} ${(item as TruckHead).capNumber ?? ""} ${item.number} ${item.registration} ${(item as TruckHead).make} ${item.location} ${item.status} ${pairOf(item as TruckHead)}`
-          : `${item.number} ${item.registration} ${(item as TruckTail).type} ${item.location} ${item.status}`;
-      // Loose match: "b 010" finds tail B010, "p-017" finds cap P017.
-      return matchesQuery(hay, query);
+          ? [
+              headLabel(item as TruckHead),
+              (item as TruckHead).capNumber,
+              item.number,
+              item.registration,
+              (item as TruckHead).make,
+              item.location,
+              item.status,
+              pairOf(item as TruckHead),
+            ]
+          : [
+              item.number,
+              item.registration,
+              (item as TruckTail).type,
+              item.location,
+              item.status,
+            ];
+      return matchesFields(fields, query);
     });
   }, [listing, statusFilter, query, tab, driverByHeadId]);
 

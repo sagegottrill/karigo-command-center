@@ -10,6 +10,9 @@ import { STORE_HOME } from "./store-routes";
 const ROLE_HOME: Record<string, string> = {
   "Platform Admin": "/workspace/app",
   "Transport Manager": "/workspace/app",
+  // The Fleet Director is the MD's boardroom seat: a login that opens the
+  // widescreen wall and nothing else.
+  "Fleet Director": "/workspace/wall",
   "Fleet Operations": "/workspace/app/dispatch",
   // The yard desk signs in onto the fleet registry — the register it owns.
   "Fleet Field Ops": "/workspace/app/fleet-registry",

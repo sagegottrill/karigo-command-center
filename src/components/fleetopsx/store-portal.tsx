@@ -575,3 +575,20 @@ export function dateOf(value: string | null | undefined): string {
   if (Number.isNaN(d.getTime())) return String(value);
   return d.toISOString().slice(0, 10);
 }
+
+/**
+ * 18/11/2026 — DAY FIRST (owner word, 19 Nov 2026).
+ *
+ * `dateOf` stays the machine's `yyyy-mm-dd`: the store's own grouping keys and
+ * every "newest first" sort compare those strings, and a day-first string does
+ * not sort chronologically. This is the same day, written the way the desks
+ * read it — so it is for the screen, the sheet and the print, never for a key.
+ */
+export function dmY(value: string | null | undefined): string {
+  if (!value) return "—";
+  const d = new Date(value);
+  if (Number.isNaN(d.getTime())) return String(value).slice(0, 10);
+  const day = String(d.getDate()).padStart(2, "0");
+  const month = String(d.getMonth() + 1).padStart(2, "0");
+  return `${day}/${month}/${d.getFullYear()}`;
+}

@@ -14,6 +14,8 @@ import { PrismaClient } from '@prisma/client';
 
 const API = 'http://127.0.0.1:3001';
 const prisma = new PrismaClient();
+// Fixture cleanup: any notification this run produced is test data too.
+const TEST_STARTED = new Date();
 const sign = (id, email, role, name) =>
   jwt.sign({ id, email, role, roles: [role], name }, process.env.JWT_SECRET, { expiresIn: '2h' });
 
@@ -60,6 +62,7 @@ const call = async (who, path, method = 'GET', body) => {
   await prisma.conversation.delete({ where: { id: first.data.id } });
   await prisma.conversationRead.deleteMany({ where: { conversationId: first.data.id } });
   console.log('cleaned up the test thread');
+  await prisma.notification.deleteMany({ where: { createdAt: { gte: TEST_STARTED } } }).catch(() => {});
   await prisma.$disconnect();
 })().catch(async (e) => {
   console.error('FAILED:', e.message);
